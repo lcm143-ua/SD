@@ -271,13 +271,13 @@ def cambiar_estado(id_ws, nuevo_estado):
         cambio_estado.set()
 
 
-########## CONEXIÓN CON EL ENGINE ##########
+########## CONEXIÓN CON EL ENGINE + CLAVE ##########
 
 def vigilar_engine(conn_engine, id_ws): # vigila la salud del engine (KO o silencio = fuga)
     conn_engine.settimeout(TIMEOUT_ENGINE)
     conectado = True
     central_avisada = None      # último estado de la central que se le ha dicho a este engine
-
+    clave_avisada = "?"
     # Lo primero: handshake y decirle al engine qué ID tiene (ya validado por la central)
     try:
         if aceptar_saludo(conn_engine):
@@ -290,14 +290,15 @@ def vigilar_engine(conn_engine, id_ws): # vigila la salud del engine (KO o silen
 
     while conectado:
         try:
-            # Si ha cambiado la conexión con la central (o es un engine recién
-            # conectado) se le avisa antes del HEALTH
-            central_ok = OK if central is not None else KO
+            # Sin clave (no autenticada o revocada) el engine no debe aceptar riegos
+            central_ok = OK if central is not None and clave is not None else KO
             if central_ok != central_avisada:
                 send(conn_engine, f"{CENTRAL}#{central_ok}")
                 central_avisada = central_ok
+            if clave != clave_avisada:
+                send(conn_engine, f"CLAVE#{clave or 'NINGUNA'}")
+                clave_avisada = clave
             send(conn_engine, HEALTH)
-            respuesta = receive(conn_engine)
         except OSError:  # incluye socket.timeout y conexión reseteada
             respuesta = None
 
@@ -432,7 +433,7 @@ def autenticarse(addr, id_ws):
     clave = respuesta.split("#")[3]
     return sock, respuesta
 
-########## HABLAR CON CENTRAL 
+########## HABLAR CON CENTRAL ##########
 def hablar_central(msg):
     global central, clave
     with lock_central:
@@ -449,7 +450,6 @@ def hablar_central(msg):
             central = None
         return respuesta
     
-# revisar mantenimieto
 def mantener_central(addr, id_ws):
     global central, auth_rechazada
     estado_notificado = AVAILABLE   # la central nos deja en AVAILABLE al autenticarnos
@@ -500,6 +500,8 @@ def cambiar_estado(id_ws, nuevo_estado):
         estado_ws = nuevo_estado
         print(f"\n[ESTADO] {id_ws} pasa a {nuevo_estado}")
         cambio_estado.set()
+        
+
 
 ########## CERRARCENTRAL ##########
 def cerrar_central():
