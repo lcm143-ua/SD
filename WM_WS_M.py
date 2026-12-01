@@ -3,6 +3,21 @@ import sys
 import threading
 import time
 
+#imports release 2
+import json 
+import os 
+import ssl 
+import requests 
+from cryptography.fernet import Fernet
+
+#seguridad
+CERT = "certs/servidor.crt"
+FICHERO_CRED = "credenciales_{}.json"
+url_registry = None
+token = None
+clave = None 
+auth_rechazada = False
+
 FORMAT = 'utf-8'
 FIN = "FIN"
 
