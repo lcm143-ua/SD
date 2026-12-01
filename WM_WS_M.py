@@ -12,9 +12,9 @@ from cryptography.fernet import Fernet
 
 #seguridad
 CERT = "certs/servidor.crt"
-FICHERO_CRED = "credenciales_{}.json"
+FICHERO_CREDENCIALES = "credenciales_{}.json"
 url_registry = None
-token = None
+token = None #viaja por https para el registry
 clave = None 
 auth_rechazada = False
 
@@ -336,6 +336,39 @@ def servidor_engine(server, puerto_engine, id_ws):
         vigilar_engine(conn_engine, id_ws)
         print(f"[ENGINE] Esperando reconexión del engine en el puerto {puerto_engine}")
 
+########## CREDENCIALES PARA EL REGISTRY ##########
+
+def fichero_credencial(id_ws):
+    return FICHERO_CREDENCIALES.format(id_ws)
+
+def cargar_credenciales(id_ws):
+    global token #esto no me gusta global, lo dejamos de momento para probar
+    token = None
+    if os.path.exists(fichero_credencial(id_ws)):
+        with open(fichero_credencial(id_ws), encoding="utf-8") as f:
+            datos = json.load(f)
+        token = datos.get("token") #da None
+
+def guardar_credenciales(id_ws):
+    with open(fichero_credencial(id_ws), "w", encoding="utf-8") as f:
+        json.dump({"id": id_ws, "token": token}, f)
+
+
+def borrar_credenciales(id_ws):
+    global token
+    token = None
+    if os.path.exists(fichero_credencial(id_ws)):
+        os.remove(fichero_credencial(id_ws))
+        
+        
+########## DAR DE ALTA Y BAJA ##########
+def verificacion(): #registry en railway: cert publico valido --> verificacion normal
+    return True if "railway.app" in url_registry else CERT
+
+
+
+########## CONECTARSE A CENTRAL ##########
+
 
 ########## MAIN ##########
 
@@ -416,11 +449,9 @@ def main():
                 print(f"[RESPUESTA CENTRAL]: {respuesta}")
 
     server.close()
-
-
-def conectar_registry():
-    pass    # pendiente: alta y baja en WM_Registry
-
+    if __name__ == "__main__":
+        print("****** WELCOME TO OUR BRILLIANT SD UA CURSO 2026/2027 SOCKET CLIENT ****")
+        main()
 
 print("****** WELCOME TO OUR BRILLIANT SD UA CURSO 2026/2027 SOCKET CLIENT ****")
 main()
