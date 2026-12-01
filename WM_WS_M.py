@@ -365,11 +365,82 @@ def borrar_credenciales(id_ws):
 def verificacion(): #registry en railway: cert publico valido --> verificacion normal
     return True if "railway.app" in url_registry else CERT
 
+def peticion_registry(metodo, id_ws, **kwargs):
+    try:
+        return requests.request(metodo, f"{url_registry}/api/ws/{id_ws}",
+                                verify=verificacion(), timeout=5, **kwargs)
+    except requests.exceptions.SSLError:
+        print("[REGISTRY] Certificado NO válido: no se envía nada (¿MITM o certificado equivocado?)")
+    except requests.RequestException as e:
+        print(f"[REGISTRY] No se puede conectar con WM_Registry ({type(e).__name__})")
+    return None
 
+
+def alta_registry(id_ws, ubicacion):
+    global token
+    r = peticion_registry("PUT", id_ws, json={"ubicacion": ubicacion})
+    if r is None:
+        return
+    if r.status_code == 201:
+        token = r.json()["token"]
+        guardar_credenciales(id_ws)
+        print(f"[REGISTRY] Alta correcta de {id_ws}. Credenciales guardadas en {fichero_credencial(id_ws)}")
+        cambio_estado.set()
+    elif r.status_code == 409:
+        print(f"[REGISTRY] {id_ws} ya estaba dada de alta")
+    else:
+        print(f"[REGISTRY] Alta rechazada: HTTP {r.status_code} {r.text}")
+
+
+def baja_registry(id_ws):
+    if token is None:
+        print("[REGISTRY] No hay credenciales: primero hay que darse de alta")
+        return
+    r = peticion_registry("DELETE", id_ws, headers={"Authorization": f"Bearer {token}"})
+    if r is None:
+        return
+    if r.status_code in (200, 404):
+        borrar_credenciales(id_ws)
+        cerrar_central()
+        print(f"[REGISTRY] Baja de {id_ws} hecha. Desconectada de la Central")
+    else:
+        print(f"[REGISTRY] Baja rechazada: HTTP {r.status_code} {r.text}")
 
 ########## CONECTARSE A CENTRAL ##########
 
 
+
+########## CERRARCENTRAL ##########
+def cerrar_central():
+    global central, clave 
+    with lock_central:
+        if central is not None:
+            try:
+                send(central, FIN)
+            except OSError:
+                pass
+            despedirse(central)
+            central = None
+    clave = None
+
+def volver_autenticar(id_ws):
+    global auth_rechazada, clave
+    if token is None:
+        print("[CENTRAL] No hay credenciales: primero hay que darse de alta (opción 1)")
+        return
+    auth_rechazada = False 
+    if central is None:
+        print("[CENTRAL] Sin conexión: se autenticará en segundo plano en cuanto conecte")
+        cambio_estado.set()
+        return
+    respuesta = hablar_central(f"AUTH#{id_ws}#{token}")
+    if respuesta is not None and respuesta.startwith("ACK#AUTH_OK#"):
+        clave = respuesta.split("#")[3]
+        print(f"[CENTRAL] Autenticada. Clave nueva recibida ({clave[:6]}...)")
+    else:
+        print(f"[CENTRAL] Autenticación rechazada: {respuesta}")
+        
+        
 ########## MAIN ##########
 
 def main():
