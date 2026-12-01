@@ -367,8 +367,7 @@ def verificacion(): #registry en railway: cert publico valido --> verificacion n
 
 def peticion_registry(metodo, id_ws, **kwargs):
     try:
-        return requests.request(metodo, f"{url_registry}/api/ws/{id_ws}",
-                                verify=verificacion(), timeout=5, **kwargs)
+        return requests.request(metodo, f"{url_registry}/api/ws/{id_ws}",verify=verificacion(), timeout=5, **kwargs)
     except requests.exceptions.SSLError:
         print("[REGISTRY] Certificado NO válido: no se envía nada (¿MITM o certificado equivocado?)")
     except requests.RequestException as e:
@@ -407,7 +406,31 @@ def baja_registry(id_ws):
         print(f"[REGISTRY] Baja rechazada: HTTP {r.status_code} {r.text}")
 
 ########## CONECTARSE A CENTRAL ##########
-
+def conectr_tls(addr):
+    ctx = ssl.create_default_context(cafile = CERT)
+    ctx.check_hostname = False
+    sock = socket.create_connection(addr, timeout = TIMEOUT_CENTRAL)
+    try:
+        return ctx.wrap_socket(sock)
+    except OSError:
+        sock.close()
+        raise
+    
+def autenticarse(addr, id_ws):
+    global clave
+    sock = conectr_tls(addr)
+    try:
+        saludar(sock)
+        send(sock, f"AUTH#{id_ws}#{token}")
+        respuesta = receive(sock)
+    except OSError:
+        sock.close()
+        raise
+    if respuesta is None or not respuesta.startswith("ACK#AUTH_OK#"):
+        despedirse(sock)
+        return None, respuesta 
+    clave = respuesta.split("#")[3]
+    return sock, respuesta
 
 
 ########## CERRARCENTRAL ##########
