@@ -432,6 +432,74 @@ def autenticarse(addr, id_ws):
     clave = respuesta.split("#")[3]
     return sock, respuesta
 
+########## HABLAR CON CENTRAL 
+def hablar_central(msg):
+    global central, clave
+    with lock_central:
+        if central is None or clave is None:
+            return None
+        
+        try:
+            send(central, msg)
+            respuesta = receive(central)
+        except OSError:
+            respuesta = None
+        if respuesta is None:
+            central.close()
+            central = None
+        return respuesta
+    
+# revisar mantenimieto
+def mantener_central(addr, id_ws):
+    global central, auth_rechazada
+    estado_notificado = AVAILABLE   # la central nos deja en AVAILABLE al autenticarnos
+    caida_avisada = False
+
+    while not saliendo.is_set():
+        cambio_estado.wait(INTERVALO_LATIDO)
+        if saliendo.is_set():
+            break
+
+        if central is None:
+            if token is None or auth_rechazada:
+                cambio_estado.clear()
+                continue    
+            if not caida_avisada:
+                print(f"\n[CENTRAL] Sin conexión, intentando autenticarse cada {REINTENTO_CENTRAL}s")
+                caida_avisada = True
+            sock, respuesta = autenticarse(addr, id_ws)
+            if sock is None:
+                if respuesta is not None:
+                    print(f"\n[CENTRAL] Autenticación rechazada: {respuesta}. Usa la opción 3 para reintentar")
+                    auth_rechazada = True   
+                    caida_avisada = False
+                time.sleep(REINTENTO_CENTRAL)
+            else:
+                with lock_central:
+                    central = sock
+                print(f"\n[CENTRAL] Autenticada. Clave de cifrado recibida ({clave[:6]}...)")
+                estado_notificado = AVAILABLE
+                caida_avisada = False
+            continue
+        
+        cambio_estado.clear()
+        estado = estado_ws
+        if estado != estado_notificado:
+            respuesta = hablar_central(f"ESTADO#{id_ws}#{estado}")
+            if respuesta is not None:
+                estado_notificado = estado
+                print(f"[RESPUESTA CENTRAL]: {respuesta}")
+        else:
+            hablar_central(f"PING#{id_ws}")
+
+
+######### CAMBIAMOS EL ESTADO #######
+def cambiar_estado(id_ws, nuevo_estado):
+    global estado_ws
+    if nuevo_estado != estado_ws:
+        estado_ws = nuevo_estado
+        print(f"\n[ESTADO] {id_ws} pasa a {nuevo_estado}")
+        cambio_estado.set()
 
 ########## CERRARCENTRAL ##########
 def cerrar_central():
