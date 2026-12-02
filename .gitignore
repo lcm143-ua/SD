@@ -4,3 +4,8 @@ __pycache__/
 database.db
 riego_*.json
 *env
+
+# Release2
+certs/
+credenciales_*.json
+registry_prueba.json
