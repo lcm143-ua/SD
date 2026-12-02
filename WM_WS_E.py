@@ -78,6 +78,10 @@ monitor_conectado = False
 # esté en curso sigue hasta terminar. Solo lo sabe el monitor, que nos lo avisa.
 central_conectada = True
 
+# Clave simétrica (Fernet) que la Central da a esta WS; llega del monitor con CLAVE#.
+# None = sin autenticar o revocada. La usará el cifrado de los mensajes de Kafka.
+clave_cifrado = None
+
 # Productor de Kafka (None hasta que el broker responde)
 productor = None
 
@@ -392,7 +396,7 @@ def recuperar_riego_pendiente():
 def atender_monitor(addr_monitor): # habla por sockets con WM_WS_M, recibe el ID y responde a cada HEALTH
     # Se conecta al monitor y responde a cada HEALTH con el estado actual.
     # Si el monitor se cae, vuelve a intentarlo cada REINTENTO_MONITOR segundos.
-    global id_ws, monitor_conectado, central_conectada
+    global id_ws, monitor_conectado, central_conectada, clave_cifrado
     while True:
         try:
             # El timeout queda puesto en el socket: si el monitor deja de enviar
@@ -429,6 +433,13 @@ def atender_monitor(addr_monitor): # habla por sockets con WM_WS_M, recibe el ID
                 elif not conectada and central_conectada:
                     print(f"\n[CENTRAL] {SIN_CENTRAL}: no se aceptan riegos nuevos (el que esté en curso sigue)")
                 central_conectada = conectada
+            elif mensaje.startswith("CLAVE#"):
+                valor = mensaje.split('#', 1)[1]
+                clave_cifrado = None if valor == "NINGUNA" else valor
+                if clave_cifrado:
+                    print("\n[SEGURIDAD] Clave de cifrado recibida del monitor")
+                else:
+                    print("\n[SEGURIDAD] Sin clave de cifrado: estación fuera de servicio")
             elif mensaje == HEALTH:
                 try:
                     send(conn, estado_engine) # estado de saludo del engine
