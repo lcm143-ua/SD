@@ -177,100 +177,6 @@ def despedirse(sock):
     sock.close()
 
 
-########## CONEXIÓN CON LA CENTRAL ##########
-
-def registrarse(addr, id_ws, ubicacion):
-    # Conecta, hace el handshake y envía REGISTER.
-    # Devuelve (socket, respuesta) si la central acepta o (None, respuesta) si rechaza.
-    # Si la central no está accesible lanza OSError.
-    sock = socket.create_connection(addr, timeout=TIMEOUT_CENTRAL)
-    try:
-        saludar(sock)
-        send(sock, f"REGISTER#{id_ws}#{ubicacion}")
-        respuesta = receive(sock)
-    except OSError:
-        sock.close()
-        raise
-
-    if respuesta is None or not respuesta.startswith("ACK#REGISTER_OK"):
-        despedirse(sock)
-        return None, respuesta
-    return sock, respuesta
-
-
-def hablar_central(msg):
-    # Envía un mensaje a la central y devuelve su respuesta (None si no hay conexión).
-    # Si la conexión falla se da por perdida y el hilo de la central la recupera.
-    global central
-    with lock_central:
-        if central is None:
-            return None
-        try:
-            send(central, msg)
-            respuesta = receive(central)
-        except OSError:  # incluye socket.timeout y conexión reseteada
-            respuesta = None
-        if respuesta is None:
-            central.close()
-            central = None
-        return respuesta
-
-
-def mantener_central(addr, id_ws, ubicacion):
-    # Hilo que se ocupa de la conexión con la central:
-    #   - comunica los cambios de estado (solo transiciones)
-    #   - si no hay nada que contar envía un PING para que la central sepa que seguimos vivos
-    #   - si la conexión se pierde, se reconecta y vuelve a registrarse
-    global central
-    estado_notificado = AVAILABLE   # la central nos deja en AVAILABLE al registrarnos
-    caida_avisada = False
-
-    while not saliendo.is_set():
-        cambio_estado.wait(INTERVALO_LATIDO)
-        if saliendo.is_set():
-            break
-
-        if central is None:
-            if not caida_avisada:
-                print(f"\n[CENTRAL] Conexión perdida, reintentando cada {REINTENTO_CENTRAL}s")
-                caida_avisada = True
-            try:
-                sock, respuesta = registrarse(addr, id_ws, ubicacion)
-            except OSError:
-                sock, respuesta = None, None
-            if sock is None:
-                if respuesta is not None:
-                    print(f"[CENTRAL] Registro rechazado: {respuesta}")
-                time.sleep(REINTENTO_CENTRAL)
-            else:
-                with lock_central:
-                    central = sock
-                print(f"\n[CENTRAL] Reconectado. [RESPUESTA CENTRAL]: {respuesta}")
-                estado_notificado = AVAILABLE
-                caida_avisada = False
-            continue
-
-        cambio_estado.clear()
-        estado = estado_ws
-        if estado != estado_notificado:
-            respuesta = hablar_central(f"ESTADO#{id_ws}#{estado}")
-            if respuesta is not None:
-                estado_notificado = estado
-                print(f"[RESPUESTA CENTRAL]: {respuesta}")
-        else:
-            hablar_central(f"PING#{id_ws}")
-
-
-def cambiar_estado(id_ws, nuevo_estado):
-    # Solo se avisa a la central cuando el estado cambia de verdad (transición).
-    # El aviso lo envía el hilo de la central, para no frenar el bucle de HEALTH.
-    global estado_ws
-    if nuevo_estado != estado_ws:
-        estado_ws = nuevo_estado
-        print(f"\n[ESTADO] {id_ws} pasa a {nuevo_estado}")
-        cambio_estado.set()
-
-
 ########## CONEXIÓN CON EL ENGINE + CLAVE ##########
 
 def vigilar_engine(conn_engine, id_ws): # vigila la salud del engine (KO o silencio = fuga)
@@ -333,6 +239,8 @@ def servidor_engine(server, puerto_engine, id_ws):
                 print(f"\n[ENGINE] Ningún engine conectado en {TIMEOUT_ENGINE}s")
                 cambiar_estado(id_ws, LEAK)
             continue
+        except OSError:     # main ha cerrado el socket al salir (opción 0)
+            return
 
         print(f"\n[ENGINE] Engine conectado desde {addr_engine}")
         vigilar_engine(conn_engine, id_ws)
