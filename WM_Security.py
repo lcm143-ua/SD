@@ -5,6 +5,7 @@ import os
 import secrets
 import sqlite3
 import ssl
+import time
 import uuid
 
 from cryptography.exceptions import InvalidTag
@@ -169,7 +170,10 @@ def next_sequence(db_path, station_id, session_id, channel, direction):
                WHERE StationID = ? AND SessionID = ? AND Channel = ? AND Direction = ?""",
             (station_id, str(session_id), channel, direction),
         ).fetchone()
-        sequence = row[0] if row is not None else 0
+        # Un contador nuevo (otro PC, estado borrado) empieza en la hora actual en
+        # microsegundos y no en 0: si no, repetiría números ya vistos por el otro
+        # extremo en la misma sesión y sus mensajes se rechazarían como repetidos.
+        sequence = row[0] if row is not None else time.time_ns() // 1000
         if not 0 <= sequence < 2 ** 64:
             raise OverflowError("message sequence exhausted")
         if row is None:
