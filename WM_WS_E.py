@@ -1,13 +1,18 @@
 # SIMULA el hardware de la estacióno de riego. Se conecta al monitor y responde a cada HEALTH con el estado de salud.
 import socket
+import ssl
 import sys
 import os
+import base64
 import json
 import threading
 import time
 import random
 import logging
-from kafka import KafkaProducer, KafkaConsumer   # pip install kafka-python
+import sqlite3
+import uuid
+from kafka import KafkaProducer, KafkaConsumer, TopicPartition   # pip install kafka-python
+import WM_Security as wm_security
 
 FORMAT = 'utf-8'
 FIN = "FIN"
@@ -24,7 +29,7 @@ ENQ = b'\x05'
 ACK = b'\x06'
 NACK = b'\x15'
 MAX_REINTENTOS = 3
-MAX_TRAMA = 1024        # bytes de DATA como máximo; más largo se considera basura
+MAX_TRAMA = 16 * 1024   # sobres AEAD tienen más overhead que los mensajes originales
 
 # Protocolo Monitor <-> Engine (el mismo que en WM_WS_M)
 HEALTH = "HEALTH"       # pregunta del monitor cada segundo, a la que el engine responde con OK o KO según su estado de salud
@@ -68,7 +73,12 @@ logging.getLogger("kafka").setLevel(logging.CRITICAL)
 # y lo lee el hilo del monitor; es una simple asignación, no hace falta lock.
 estado_engine = OK
 id_ws = None
+clave_sesion = None
+sesion_criptografica = None
+sesion_engine = None
 id_asignado = threading.Event()     # el consumidor de órdenes necesita el ID para su grupo
+secure_sockets = {}
+secure_sockets_lock = threading.Lock()
 
 # Sin monitor la estación está AVERIADA: no se puede regar (ni a mano) y el riego
 # en curso se corta, porque nadie vigila si hay fugas
@@ -88,6 +98,40 @@ bloqueada = False
 # teclado y el hilo del riego, así que se protege con un lock.
 riego = None
 lock_riego = threading.Lock()
+
+
+def asignar_identidad_monitor(mensaje):
+    global id_ws, clave_sesion, sesion_criptografica, sesion_engine
+    partes = mensaje.split("#")
+    if partes[0] != "ID" or len(partes) != 5 or not partes[1]:
+        raise ValueError("identidad del monitor no válida")
+
+    try:
+        clave = base64.b64decode(partes[2].encode("ascii"), altchars=b"-_", validate=True)
+    except (UnicodeEncodeError, ValueError):
+        raise ValueError("clave del monitor no válida") from None
+    if len(clave) != 32:
+        raise ValueError("clave del monitor no válida")
+
+    if (
+        not partes[3].isdigit()
+        or not partes[4].startswith(f"{partes[3]}.")
+        or not partes[4][len(partes[3]) + 1:].isdigit()
+    ):
+        raise ValueError("sesión del monitor no válida")
+    id_ws = partes[1]
+    clave_sesion = clave
+    sesion_criptografica = partes[3]
+    sesion_engine = partes[4]
+    id_asignado.set()
+    return id_ws
+
+
+def aceptar_identidad_monitor(mensaje):
+    global monitor_conectado
+    estacion = asignar_identidad_monitor(mensaje)
+    monitor_conectado = True
+    return estacion
 
 
 ########## PROTOCOLO <STX><DATA><ETX><LRC> ##########
@@ -145,7 +189,18 @@ def recibir_trama(sock):
 
 
 def send(sock, msg):
-    # Envía la trama y espera su ACK. Con NACK (o respuesta rara) se reenvía.
+    # El mensaje inicial de identidad se encuentra protegido por TLS. El resto de
+    # mensajes del canal local lleva además autenticación AES-GCM.
+    secure = _socket_cifrado(sock)
+    if secure is not None:
+        sequence = wm_security.next_sequence(
+            secure["state_db"], secure["station"], secure["session"],
+            secure["channel"], secure["send_direction"],
+        )
+        msg = wm_security.seal_message(
+            secure["key"], secure["station"], secure["session"],
+            secure["channel"], secure["send_direction"], sequence, msg,
+        ).decode("ascii")
     trama = empaquetar(msg)
     for _ in range(MAX_REINTENTOS):
         sock.sendall(trama)
@@ -155,6 +210,30 @@ def send(sock, msg):
         if confirmacion == ACK:
             return
     raise ConnectionError(f"trama rechazada {MAX_REINTENTOS} veces")
+
+
+def _socket_cifrado(sock):
+    with secure_sockets_lock:
+        return secure_sockets.get(sock)
+
+
+def _activar_socket_cifrado(sock, key, station_id, session_id, channel,
+                            send_direction, receive_direction, state_db):
+    with secure_sockets_lock:
+        secure_sockets[sock] = {
+            "key": key,
+            "station": station_id,
+            "session": str(session_id),
+            "channel": channel,
+            "send_direction": send_direction,
+            "receive_direction": receive_direction,
+            "state_db": state_db,
+        }
+
+
+def _desactivar_socket_cifrado(sock):
+    with secure_sockets_lock:
+        secure_sockets.pop(sock, None)
 
 
 def receive(sock):
@@ -169,6 +248,18 @@ def receive(sock):
             try:
                 msg = datos.decode(FORMAT)
                 sock.sendall(ACK)
+                secure = _socket_cifrado(sock)
+                if secure is not None:
+                    msg, envelope = wm_security.open_message(
+                        secure["key"], datos, secure["station"], secure["session"],
+                        secure["channel"], secure["receive_direction"],
+                    )
+                    if not wm_security.mark_message_seen(
+                            secure["state_db"], secure["station"], secure["session"],
+                            secure["channel"], secure["receive_direction"],
+                            envelope["message_id"], envelope["sequence"]):
+                        raise wm_security.MessageSecurityError(
+                            "replayed encrypted message")
                 return msg
             except UnicodeDecodeError:
                 pass
@@ -209,7 +300,7 @@ def conectar_kafka(bootstrap):
     escuchar_ordenes(bootstrap)
 
 
-def publicar_evento(mensaje, confirmar=False):
+def publicar_evento(mensaje, confirmar=False, message_id=None):
     # Publica un evento de riego para WM_Central (que se lo reenvía al operario).
     # Formatos:
     #   RIEGO_INICIO#id_ws#operario#limite_segundos
@@ -220,14 +311,27 @@ def publicar_evento(mensaje, confirmar=False):
     # Con confirmar=True se espera a que el broker lo guarde (para el RIEGO_FIN,
     # que no se puede perder). Devuelve True si se ha publicado.
     if productor is None:
-        print(f"[KAFKA] Sin conexión con el broker, no se publica: {mensaje}")
+        print("[KAFKA] Sin conexión con el broker; evento pendiente")
+        return False
+    if id_ws is None or clave_sesion is None or len(clave_sesion) != 32:
+        print("[KAFKA] Evento denegado: no hay una sesión criptográfica válida")
         return False
     try:
-        envio = productor.send(TOPIC_EVENTOS, key=id_ws.encode(FORMAT), value=mensaje.encode(FORMAT))
+        sequence = wm_security.next_sequence(
+            wm_security.station_state_db_path(id_ws), id_ws,
+            sesion_criptografica, f"kafka:{TOPIC_EVENTOS}", "engine->central",
+        )
+        encrypted = wm_security.seal_message(
+            clave_sesion, id_ws, sesion_criptografica,
+            f"kafka:{TOPIC_EVENTOS}", "engine->central", sequence,
+            mensaje, message_id=message_id,
+        )
+        envio = productor.send(
+            TOPIC_EVENTOS, key=id_ws.encode(FORMAT), value=encrypted)
         if confirmar:
             envio.get(timeout=5)
     except Exception as e:
-        print(f"[KAFKA] No se ha podido publicar '{mensaje}': {e}")
+        print(f"[KAFKA] No se ha podido publicar el evento ({type(e).__name__})")
         return False
     return True
 
@@ -252,21 +356,66 @@ def escuchar_ordenes(bootstrap):
         except Exception:
             time.sleep(REINTENTO_KAFKA)
 
+    espera_reintento = 1
     for registro in consumidor:
-        partes = registro.value.decode(FORMAT).split('#')
-        if len(partes) >= 2 and partes[1] == id_ws:
-            atender_orden(partes)
-        consumidor.commit()
+        try:
+            if not isinstance(registro.key, bytes) or not isinstance(registro.value, bytes):
+                raise wm_security.MessageSecurityError("invalid Kafka message")
+            envelope = wm_security.peek_envelope(registro.value)
+            if envelope["station"] != id_ws:
+                consumidor.commit()
+                continue
+            if registro.key != id_ws.encode(FORMAT):
+                raise wm_security.MessageSecurityError("Kafka key mismatch")
+            if (
+                clave_sesion is None
+                or sesion_criptografica is None
+                or envelope["session"] != str(sesion_criptografica)
+            ):
+                raise wm_security.MessageSecurityError("stale station session")
+            mensaje, envelope = wm_security.open_message(
+                clave_sesion, registro.value, id_ws, sesion_criptografica,
+                f"kafka:{TOPIC_ORDENES}", "central->engine",
+            )
+            state_db = wm_security.station_state_db_path(id_ws)
+            if wm_security.message_seen(
+                    state_db, id_ws, sesion_criptografica,
+                    f"kafka:{TOPIC_ORDENES}", "central->engine",
+                    envelope["message_id"], envelope["sequence"]):
+                consumidor.commit()
+                continue
+            partes = mensaje.split("#")
+            if len(partes) < 2 or partes[1] != id_ws:
+                raise wm_security.MessageSecurityError("inner station mismatch")
+            atender_orden(partes, envelope["message_id"])
+            wm_security.mark_message_seen(
+                state_db, id_ws, sesion_criptografica,
+                f"kafka:{TOPIC_ORDENES}", "central->engine",
+                envelope["message_id"], envelope["sequence"],
+            )
+            consumidor.commit()
+            espera_reintento = 1
+        except (wm_security.MessageSecurityError, sqlite3.Error) as error:
+            print(f"[KAFKA] Orden no procesada ({type(error).__name__}); offset pendiente")
+            consumidor.seek(
+                TopicPartition(registro.topic, registro.partition), registro.offset)
+            time.sleep(espera_reintento)
+            espera_reintento = min(espera_reintento * 2, 30)
+        except Exception as error:
+            print(f"[KAFKA] Error al procesar una orden ({type(error).__name__}); offset pendiente")
+            consumidor.seek(
+                TopicPartition(registro.topic, registro.partition), registro.offset)
+            time.sleep(espera_reintento)
+            espera_reintento = min(espera_reintento * 2, 30)
 
 
-def atender_orden(partes):
+def atender_orden(partes, message_id=None):
     global bloqueada
     orden = partes[0]
-    print(f"\n[CENTRAL] Orden recibida: {'#'.join(partes)}")
 
     if orden == "REGAR" and len(partes) == 4 and partes[3].isdigit():
         operario = partes[2]
-        ok, motivo = iniciar_riego(operario, int(partes[3]))
+        ok, motivo = iniciar_riego(operario, int(partes[3]), message_id)
         if not ok:
             print(f"[RIEGO] No se puede regar: {motivo}")
             publicar_evento(f"RECHAZADO#{id_ws}#{operario}#{motivo}")
@@ -279,12 +428,12 @@ def atender_orden(partes):
         bloqueada = False
         print("[ACTIVAR] Estación activada de nuevo por la central")
     else:
-        print("[CENTRAL] Orden desconocida, se ignora")
+        print("[CENTRAL] Orden autenticada no válida; se ignora")
 
 
 ########## RIEGO ##########
 
-def iniciar_riego(operario, limite):
+def iniciar_riego(operario, limite, order_message_id=None):
     # Abre la electroválvula si la estación puede regar. Devuelve (ok, motivo).
     # La usan el menú local y la orden REGAR que llega de la central.
     global riego
@@ -302,12 +451,27 @@ def iniciar_riego(operario, limite):
         if riego is not None:
             return False, "ya hay un riego en curso"
         # permite cortar el riego sin esperar al segundo
-        riego = {"operario": operario,"limite": limite,"inicio": time.time(),"volumen": 0.0,"caudal": 0.0,"motivo_fin": None,"despertar": threading.Event()}  
+        riego = {
+            "operario": operario,
+            "limite": limite,
+            "inicio": time.time(),
+            "volumen": 0.0,
+            "caudal": 0.0,
+            "motivo_fin": None,
+            "order_message_id": order_message_id,
+            "start_message_id": uuid.uuid4().hex,
+            "end_message_id": uuid.uuid4().hex,
+            "despertar": threading.Event(),
+        }
         # se crea el hilo del riego
         riego["hilo"] = threading.Thread(target=bucle_riego, args=(riego,), daemon=True)
 
     print(f"\n[RIEGO] Electroválvula ABIERTA. Operario: {operario} | Límite: {limite} s")
-    publicar_evento(f"RIEGO_INICIO#{id_ws}#{operario}#{limite}")
+    guardar_riego(riego, 0)
+    publicar_evento(
+        f"RIEGO_INICIO#{id_ws}#{operario}#{limite}",
+        message_id=riego["start_message_id"],
+    )
     riego["hilo"].start()
     return True, ""
 
@@ -355,7 +519,10 @@ def bucle_riego(r): # Solo existe mientras se riega: mie el caudal cada segundo 
     print(f"[RESUMEN] Operario: {r['operario']} | Volumen total: {r['volumen']:.2f} l | Duración: {duracion} s")
     # Solo se borra el fichero si el broker ha recibido el RIEGO_FIN: si no, se
     # reenvía cuando el engine vuelva a arrancar
-    if publicar_evento(f"RIEGO_FIN#{id_ws}#{r['operario']}#{r['volumen']:.2f}#{duracion}#{r['motivo_fin']}", confirmar=True):
+    guardar_riego(r, duracion)
+    if publicar_evento(
+            f"RIEGO_FIN#{id_ws}#{r['operario']}#{r['volumen']:.2f}#{duracion}#{r['motivo_fin']}",
+            confirmar=True, message_id=r["end_message_id"]):
         borrar_riego()
 
 
@@ -363,7 +530,14 @@ def guardar_riego(r, duracion):
     # Lo regado hasta ahora, por si el engine se cae a mitad del riego
     try:
         with open(FICHERO_RIEGO.format(id_ws), "w", encoding=FORMAT) as f:
-            json.dump({"operario": r["operario"], "volumen": round(r["volumen"], 2), "duracion": duracion}, f)
+            json.dump({
+                "operario": r["operario"],
+                "volumen": round(r["volumen"], 2),
+                "duracion": duracion,
+                "order_message_id": r.get("order_message_id"),
+                "start_message_id": r.get("start_message_id"),
+                "end_message_id": r.get("end_message_id"),
+            }, f)
     except OSError as e:
         print(f"[RIEGO] No se puede guardar el riego en disco: {e}")
 
@@ -384,7 +558,10 @@ def recuperar_riego_pendiente():
     except (OSError, ValueError):
         return
     print(f"\n[RIEGO] Riego interrumpido por una caída del engine: {r['volumen']:.2f} l en {r['duracion']} s. Se informa a la central")
-    while not publicar_evento(f"RIEGO_FIN#{id_ws}#{r['operario']}#{r['volumen']:.2f}#{r['duracion']}#{FIN_CAIDA_ENGINE}", confirmar=True):
+    end_message_id = r.get("end_message_id") or uuid.uuid4().hex
+    while not publicar_evento(
+            f"RIEGO_FIN#{id_ws}#{r['operario']}#{r['volumen']:.2f}#{r['duracion']}#{FIN_CAIDA_ENGINE}",
+            confirmar=True, message_id=end_message_id):
         time.sleep(REINTENTO_KAFKA)
     borrar_riego()
 
@@ -392,21 +569,33 @@ def recuperar_riego_pendiente():
 def atender_monitor(addr_monitor): # habla por sockets con WM_WS_M, recibe el ID y responde a cada HEALTH
     # Se conecta al monitor y responde a cada HEALTH con el estado actual.
     # Si el monitor se cae, vuelve a intentarlo cada REINTENTO_MONITOR segundos.
-    global id_ws, monitor_conectado, central_conectada
+    global id_ws, clave_sesion, sesion_criptografica, sesion_engine
+    global monitor_conectado, central_conectada
     while True:
+        monitor_conectado = False
+        clave_sesion = None
+        sesion_criptografica = None
+        sesion_engine = None
+        id_asignado.clear()
         try:
             # El timeout queda puesto en el socket: si el monitor deja de enviar
             # HEALTH (caída silenciosa, red cortada...) el receive salta y se reconecta
             conn = socket.create_connection(addr_monitor, timeout=TIMEOUT_MONITOR)
+            context = wm_security.tls_client_context(
+                "WM_WS_TLS_CA", "WM_WS_TLS_CLIENT_CERTFILE",
+                "WM_WS_TLS_CLIENT_KEYFILE",
+            )
+            server_name = os.environ.get("WM_WS_TLS_SERVER_NAME", addr_monitor[0])
+            conn = context.wrap_socket(conn, server_hostname=server_name)
             saludar(conn)
-        except OSError:
+        except (OSError, RuntimeError, ssl.SSLError) as error:
             print(f"\n[MONITOR] No se puede conectar a {addr_monitor}, reintentando en {REINTENTO_MONITOR}s")
             time.sleep(REINTENTO_MONITOR)
             continue
 
         print(f"\n[MONITOR] Conectado al monitor en {addr_monitor}")
-        monitor_conectado = True
         conectado = True
+        identidad_recibida = False
         while conectado:
             try:
                 mensaje = receive(conn) # recibe el mensaje del monitor
@@ -418,10 +607,23 @@ def atender_monitor(addr_monitor): # habla por sockets con WM_WS_M, recibe el ID
 
             if mensaje is None:
                 conectado = False
+            elif not identidad_recibida:
+                try:
+                    estacion = aceptar_identidad_monitor(mensaje)
+                except ValueError:
+                    print("[MONITOR] Identidad recibida no válida")
+                    conectado = False
+                else:
+                    _activar_socket_cifrado(
+                        conn, clave_sesion, estacion, sesion_engine,
+                        "tcp:monitor-engine", "engine->monitor", "monitor->engine",
+                        wm_security.station_state_db_path(estacion),
+                    )
+                    identidad_recibida = True
+                    print(f"[MONITOR] ID asignado a este engine: {estacion}")
             elif mensaje.startswith("ID#"):
-                id_ws = mensaje.split('#')[1]
-                print(f"[MONITOR] ID asignado a este engine: {id_ws}")
-                id_asignado.set()
+                print("[MONITOR] Identidad inesperada; se cierra la conexión")
+                conectado = False
             elif mensaje.startswith(f"{CENTRAL}#"):
                 conectada = mensaje.split('#')[1] == OK
                 if conectada and not central_conectada:
@@ -437,8 +639,14 @@ def atender_monitor(addr_monitor): # habla por sockets con WM_WS_M, recibe el ID
             else:
                 print(f"\n[MONITOR] Mensaje desconocido: {mensaje}")
 
+        _desactivar_socket_cifrado(conn)
         despedirse(conn)
         monitor_conectado = False
+        clave_sesion = None
+        sesion_criptografica = None
+        sesion_engine = None
+        id_ws = None
+        id_asignado.clear()
         print("\n[ESTADO] Estación AVERIADA: sin monitor no se aceptan riegos")
         if parar_riego(FIN_SIN_MONITOR):
             print("[AVERÍA] Riego en curso cortado: nadie vigila la estación")
@@ -519,5 +727,6 @@ def main():
 
 ########## MAIN ##########
 
-print("****** WM_WS_E - ENGINE DE ESTACIÓN DE RIEGO ****")
-main()
+if __name__ == "__main__":
+    print("****** WM_WS_E - ENGINE DE ESTACIÓN DE RIEGO ****")
+    main()

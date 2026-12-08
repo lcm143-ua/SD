@@ -1,14 +1,26 @@
 import socket
+import ssl
 import threading
 import sys
 import os
+import ipaddress
+import base64
 import json
 import sqlite3
+import hashlib
+import hmac
+import secrets
 import queue
 import time
 import logging
+from datetime import datetime, timezone
 from collections import deque
+from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.hashes import SHA256
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from kafka import KafkaProducer, KafkaConsumer, TopicPartition   # pip install kafka-python
 from kafka.admin import KafkaAdminClient, NewTopic
 from kafka.errors import TopicAlreadyExistsError
@@ -17,7 +29,7 @@ from kafka.errors import TopicAlreadyExistsError
 # no la hay: allí se usa únicamente el panel web.
 try:
     import tkinter as tk
-    from tkinter import ttk
+    from tkinter import messagebox, ttk
     from PIL import Image, ImageTk   # Tkinter no abre JPG por sí solo (pip install pillow)
 except ImportError:
     tk = None
@@ -27,10 +39,18 @@ FIN = "FIN"
 
 # Carpeta del programa: la imagen del mapa está aquí aunque se lance desde otro sitio
 CARPETA = os.path.dirname(os.path.abspath(__file__))
+CARPETA_RAIZ = os.path.dirname(CARPETA)
+if CARPETA_RAIZ not in sys.path:
+    sys.path.insert(0, CARPETA_RAIZ)
+import WM_Security as wm_security
+import WM_FO_Gateway as fo_gateway
 
 # Ruta de la BD. En Railway se apunta a un volumen (WM_DB=/data/database.db)
 # para que no se borre en cada despliegue.
-DB_PATH = os.environ.get("WM_DB", "database.db")
+DB_PATH = os.environ.get(
+    "WM_DB",
+    os.path.abspath(os.path.join(CARPETA, os.pardir, "database.db")),
+)
 
 # Kafka (ver los formatos de cada mensaje en las funciones que los envían)
 TOPIC_EVENTOS = "WM_eventos"        # Engine -> Central
@@ -64,9 +84,22 @@ ENQ = b'\x05'
 ACK = b'\x06'
 NACK = b'\x15'
 MAX_REINTENTOS = 3
-MAX_TRAMA = 1024        # bytes de DATA como máximo; más largo se considera basura
+MAX_TRAMA = 16 * 1024   # sobres AEAD tienen más overhead que los mensajes originales
 
 TIMEOUT_MONITOR = 10    # segundos sin recibir nada de un monitor (envía PING cada 2 s) = desconectado
+
+# Consumidor de eventos Kafka. Ante un error de SQLite no se confirma el offset: se reintenta
+# unas veces seguidas y, si sigue fallando, se vuelve a leer el mismo evento con una pausa
+# creciente (nunca se salta ni se confirma un evento sin procesar).
+REINTENTOS_EVENTO = 3           # intentos seguidos antes de dejar el evento pendiente
+ESPERA_REINTENTO_EVENTO = 0.5   # segundos entre intentos seguidos (se duplica cada vez)
+ESPERA_EVENTO_PENDIENTE = 5     # segundos antes de volver a leer un evento pendiente
+ESPERA_MAX_EVENTO_PENDIENTE = 30
+parar_hilos = threading.Event() # solo para apagar los hilos de Kafka de forma ordenada
+
+secure_sockets = {}
+secure_sockets_lock = threading.Lock()
+audit_lock = threading.Lock()
 
 # Disponible, Regando, Fuga, Out of Service, Desconectada
 ESTADOS_WS = ("AVAILABLE", "WATERING", "LEAK", "STOPPED", "OFFLINE")
@@ -154,6 +187,76 @@ cursor.execute("""
     )
 """)
 
+# Auditoría de seguridad: quién (estación, IP:puerto), cuándo, qué y con qué resultado.
+# Nunca se guardan credenciales ni hashes.
+cursor.execute("""
+    CREATE TABLE IF NOT EXISTS auditoria(
+        ID INTEGER PRIMARY KEY AUTOINCREMENT,
+        Fecha TEXT NOT NULL,
+        Estacion TEXT,
+        Origen TEXT,
+        Accion TEXT NOT NULL,
+        Resultado TEXT NOT NULL,
+        Detalle TEXT
+    )
+""")
+
+cursor.execute("""
+    CREATE TABLE IF NOT EXISTS station_keys(
+        StationID TEXT PRIMARY KEY,
+        Nonce BLOB NOT NULL,
+        Ciphertext BLOB NOT NULL,
+        KeyFingerprint BLOB NOT NULL UNIQUE
+    )
+""")
+
+# La generación cambia solo cuando se rota la clave. Así, una reconexión normal conserva
+# la sesión criptográfica y los eventos Kafka pendientes siguen siendo verificables.
+cursor.execute("""
+    CREATE TABLE IF NOT EXISTS wm_station_crypto_sessions(
+        StationID TEXT PRIMARY KEY,
+        SessionID INTEGER NOT NULL
+    )
+""")
+cursor.execute("""
+    CREATE TABLE IF NOT EXISTS wm_crypto_sequences(
+        StationID TEXT NOT NULL,
+        SessionID TEXT NOT NULL,
+        Channel TEXT NOT NULL,
+        Direction TEXT NOT NULL,
+        NextSequence INTEGER NOT NULL,
+        PRIMARY KEY (StationID, SessionID, Channel, Direction)
+    )
+""")
+cursor.execute("""
+    CREATE TABLE IF NOT EXISTS wm_crypto_received(
+        StationID TEXT NOT NULL,
+        SessionID TEXT NOT NULL,
+        Channel TEXT NOT NULL,
+        Direction TEXT NOT NULL,
+        MessageID TEXT NOT NULL,
+        Sequence INTEGER NOT NULL,
+        PRIMARY KEY (StationID, SessionID, Channel, Direction, MessageID),
+        UNIQUE (StationID, SessionID, Channel, Direction, Sequence)
+    )
+""")
+
+cursor.execute("""
+    CREATE TABLE IF NOT EXISTS wm_fo_gateway_nonces(
+        Nonce TEXT PRIMARY KEY,
+        IssuedAt INTEGER NOT NULL
+    )
+""")
+cursor.execute("""
+    CREATE TABLE IF NOT EXISTS wm_weather_alerts(
+        StationID TEXT PRIMARY KEY,
+        AlertAt TEXT NOT NULL,
+        Description TEXT NOT NULL,
+        Severity TEXT NOT NULL,
+        BlockApplied INTEGER NOT NULL DEFAULT 0
+    )
+""")
+
 cursor.executemany("INSERT OR IGNORE INTO operarios (ID, Nombre) VALUES (?, ?)", OPERARIOS_INICIALES)
 cursor.executemany("INSERT OR IGNORE INTO estaciones (ID, Location, Status) VALUES (?, ?, 'OFFLINE')", ESTACIONES_INICIALES)
 
@@ -164,6 +267,7 @@ conexion.commit()
 # (uno por cada monitor conectado y el del panel), así que se protege con un lock.
 estaciones = {}
 lock_estaciones = threading.Lock()
+lock_eventos_criptograficos = threading.Lock()
 
 # Mensajes para el registro de eventos del panel. Los hilos de los sockets no pueden
 # tocar la ventana de Tkinter, así que dejan los mensajes en esta cola y el panel los recoge.
@@ -213,6 +317,226 @@ def log(mensaje):
 def ahora():
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
+def _limpiar(valor, maximo=64):
+    # Lo que llega de la red se limpia antes de guardarlo o mostrarlo (sin saltos de línea, longitud acotada)
+    if valor is None:
+        return None
+    return "".join(c if c.isprintable() else "?" for c in str(valor))[:maximo]
+
+def _origen(addr):
+    if isinstance(addr, tuple) and len(addr) >= 2:
+        return f"{addr[0]}:{addr[1]}"
+    return _limpiar(addr)
+
+AUDIT_DETAIL_KEYS = frozenset({
+    "station_id", "operator_id", "previous_state", "new_state", "state",
+    "limit_seconds", "volume_l", "duration_seconds", "reason",
+    "irrigation_id", "source_ip_status", "source_ip_source", "transport",
+    "topic", "partition", "offset", "error_type", "result_code",
+    "reconnected", "key_restored", "location", "station_ip", "database_persisted",
+    "order_delivered", "request_kind",
+})
+AUDIT_SAFE_REASONS = frozenset({
+    "TIEMPO", "MANUAL", "FUGA", "APAGADO", "BLOQUEO", "SIN_MONITOR",
+    "CAIDA_ENGINE", "AVERIA", "DESCONEXION", "REVOCACION", "OTHER",
+})
+_AUDIT_UNSET = object()
+
+
+def _ip_origen(addr):
+    if not isinstance(addr, tuple) or not addr:
+        return None
+    raw_ip = addr[0]
+    if not isinstance(raw_ip, str):
+        return None
+    try:
+        return str(ipaddress.ip_address(raw_ip.split("%", 1)[0]))
+    except ValueError:
+        return None
+
+
+def _detalles_auditoria(details):
+    if not isinstance(details, dict):
+        return {}
+    safe = {}
+    for key, value in details.items():
+        if key not in AUDIT_DETAIL_KEYS:
+            continue
+        if value is None or isinstance(value, (bool, int, float)):
+            safe[key] = value
+        elif isinstance(value, str):
+            if key == "reason":
+                normalized = value.strip().upper()
+                safe[key] = normalized if normalized in AUDIT_SAFE_REASONS else "OTHER"
+            else:
+                safe[key] = _limpiar(value, 160)
+    return safe
+
+
+def auditar(accion, resultado, id_estacion=None, addr=None, detalle="",
+            *, actor_type=None, source_ip=_AUDIT_UNSET,
+            source_ip_status=None, source_ip_source=None, details=None):
+    actor_id = _limpiar(id_estacion)
+    if actor_type is None:
+        if actor_id and actor_id.startswith("WS_"):
+            actor_type = "WS"
+        elif actor_id and actor_id.startswith("FO_"):
+            actor_type = "FO"
+        elif actor_id == OPERARIO_CENTRAL:
+            actor_type = "CENTRAL"
+        else:
+            actor_type = "UNKNOWN"
+
+    if source_ip is _AUDIT_UNSET:
+        source_ip = _ip_origen(addr)
+        source_ip_source = source_ip_source or ("tcp_peer" if source_ip else "unavailable")
+    elif source_ip is not None:
+        try:
+            source_ip = str(ipaddress.ip_address(str(source_ip)))
+        except ValueError:
+            source_ip = None
+
+    if source_ip_status is None:
+        source_ip_status = "available" if source_ip else "unavailable"
+    if source_ip_source is None:
+        source_ip_source = "provided" if source_ip else "not_exposed_by_transport"
+
+    timestamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    event_type = _limpiar(accion, 64)
+    action = _limpiar(resultado, 64)
+    description = _limpiar(detalle, 240) or ""
+    event = {
+        "timestamp": timestamp,
+        "actor": {"type": _limpiar(actor_type, 24), "id": actor_id},
+        "source_ip": source_ip,
+        "source_ip_status": _limpiar(source_ip_status, 80),
+        "source_ip_source": _limpiar(source_ip_source, 100),
+        "event_type": event_type,
+        "action": action,
+        "description": description,
+        "details": _detalles_auditoria(details),
+    }
+    payload = json.dumps(event, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    legacy_origin = _origen(addr) if addr is not None else source_ip
+    try:
+        with audit_lock:
+            con = sqlite3.connect(DB_PATH, timeout=5)
+            try:
+                con.execute("PRAGMA busy_timeout = 5000")
+                with con:
+                    con.execute(
+                        """INSERT INTO auditoria
+                           (Fecha, Estacion, Origen, Accion, Resultado, Detalle)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
+                        (timestamp, actor_id, legacy_origin, event_type, action, payload))
+            finally:
+                con.close()
+    except sqlite3.Error as e:
+        log(f"[AUDIT] ERROR: no se pudo persistir {event_type} ({type(e).__name__})")
+        return False
+    log(f"[AUDIT] {payload}")
+    return True
+
+
+def _addr_estacion(id_estacion):
+    with lock_estaciones:
+        estacion = estaciones.get(id_estacion)
+        return estacion.get("addr") if estacion is not None else None
+
+
+def _auditar_accion_fo(
+    id_operario, accion, descripcion, details=None, record=None, attestation=None,
+):
+    parametros = dict(details or {})
+    if record is not None:
+        parametros.update({
+            "topic": getattr(record, "topic", None),
+            "partition": getattr(record, "partition", None),
+            "offset": getattr(record, "offset", None),
+        })
+    source_ip = None
+    source_ip_status = "unavailable"
+    source_ip_source = "Kafka ConsumerRecord does not expose producer IP"
+    if attestation is not None and attestation.get("source_ip_status") == "verified":
+        source_ip = attestation["source_ip"]
+        source_ip_status = "available"
+        source_ip_source = "gateway_" + attestation["source_ip_source"]
+    elif attestation is not None:
+        source_ip_source = "gateway_source_ip_unverified"
+    return auditar(
+        "FO_ACTION", accion, id_operario, detalle=descripcion,
+        actor_type="FO", source_ip=source_ip,
+        source_ip_status=source_ip_status,
+        source_ip_source=source_ip_source,
+        details=parametros,
+    )
+
+
+def _validar_atestacion_gateway(record, now=None):
+    if getattr(record, "topic", None) != TOPIC_PETICIONES:
+        raise fo_gateway.GatewayAttestationError("UNEXPECTED_TOPIC")
+    headers = [
+        value for name, value in (getattr(record, "headers", None) or [])
+        if name == fo_gateway.ATTESTATION_HEADER
+    ]
+    if len(headers) != 1:
+        raise fo_gateway.GatewayAttestationError("MISSING_OR_DUPLICATE_ATTESTATION")
+    key = getattr(record, "key", None)
+    value = getattr(record, "value", None)
+    if not isinstance(key, bytes) or not isinstance(value, bytes):
+        raise fo_gateway.GatewayAttestationError("INVALID_RECORD_BYTES")
+    metadata = fo_gateway.verify_attestation(
+        headers[0], fo_gateway.load_hmac_key(),
+        getattr(record, "topic", None), key, value, now=now,
+    )
+    try:
+        with transaccion() as c:
+            c.execute(
+                "DELETE FROM wm_fo_gateway_nonces WHERE IssuedAt < ?",
+                ((int(time.time()) if now is None else int(now))
+                 - 2 * fo_gateway.MAX_ATTESTATION_AGE_SECONDS,),
+            )
+            c.execute(
+                "INSERT INTO wm_fo_gateway_nonces (Nonce, IssuedAt) VALUES (?, ?)",
+                (metadata["nonce"], metadata["timestamp"]),
+            )
+    except sqlite3.IntegrityError:
+        raise fo_gateway.GatewayAttestationError("NONCE_REUSED") from None
+    return metadata
+
+
+def _auditar_evento_ws(id_estacion, event_type, action, description,
+                       *, addr=_AUDIT_UNSET, details=None, transport="TCP"):
+    if addr is _AUDIT_UNSET:
+        addr = _addr_estacion(id_estacion)
+    source_ip = _ip_origen(addr)
+    source_ip_source = (
+        "authenticated_monitor_tcp_peer; Kafka producer IP unavailable"
+        if transport == "Kafka" and source_ip
+        else "accepted_tcp_peer" if source_ip
+        else "Kafka record does not expose producer IP" if transport == "Kafka"
+        else "no authenticated TCP peer"
+    )
+    parametros = dict(details or {})
+    parametros["transport"] = transport
+    return auditar(
+        event_type, action, id_estacion, addr if source_ip else None, description,
+        actor_type="WS", source_ip=source_ip,
+        source_ip_status="available" if source_ip else "unavailable",
+        source_ip_source=source_ip_source,
+        details=parametros,
+    )
+
+
+def _parsear_sector(sector_raw):
+    if not sector_raw:
+        return None
+    try:
+        partes = sector_raw.split(",")
+        return (int(partes[0]), int(partes[1]))
+    except (IndexError, ValueError):
+        return None
+
 def obtener_sectores_ocupados():
     ocupados = set()
     for e in estaciones.values():
@@ -239,20 +563,34 @@ def asignar_sector(id_estacion, ubicacion, sector_idx=None):
 
 def cargar_estaciones_bd():
     # Al arrancar no sabemos el estado real de ninguna estación hasta que se
-    # conecte, así que todas las registradas pasan a OFFLINE (punto 1 de la mecánica)
+    # conecte, salvo una revocación pendiente: STOPPED y sin clave es su marca durable.
     conexion = sqlite3.connect(DB_PATH)
     cursor = conexion.cursor()
 
     cursor.execute("""
         UPDATE estaciones
-        SET Status = 'OFFLINE', Flow = NULL, Accum = NULL, Operator = NULL
+        SET Status = CASE
+                WHEN Status = 'STOPPED' AND NOT EXISTS (
+                    SELECT 1 FROM station_keys WHERE StationID = estaciones.ID
+                ) THEN 'STOPPED'
+                ELSE 'OFFLINE'
+            END,
+            Flow = NULL, Accum = NULL, Operator = NULL
     """)
     # Los riegos que quedaron abiertos NO se cierran aquí: su RIEGO_FIN sigue en
     # Kafka esperando a la central (grupo WM_Central) y los cerrará con los datos reales
     conexion.commit()
 
-    cursor.execute("SELECT ID, Location, Sector FROM estaciones")
-    for id_estacion, ubicacion, sector_raw in cursor.fetchall():
+    cursor.execute("""
+        SELECT e.ID, e.Location, e.Sector, e.Status,
+               NOT EXISTS (
+                   SELECT 1 FROM station_keys k WHERE k.StationID = e.ID
+               ),
+               (SELECT SessionID FROM wm_station_crypto_sessions s
+                WHERE s.StationID = e.ID)
+        FROM estaciones e
+    """)
+    for id_estacion, ubicacion, sector_raw, estado, sin_clave, session_id in cursor.fetchall():
         sector = None
         if sector_raw:
             try:
@@ -264,8 +602,10 @@ def cargar_estaciones_bd():
             "id": id_estacion,
             "ubicacion": ubicacion,
             "sector": sector,
-            "estado": "OFFLINE",
+            "estado": estado,
             "bloqueada": False,
+            "clave_revocada": estado == "STOPPED" and bool(sin_clave),
+            "crypto_session_id": session_id,
             "addr": None,
             "conn": None
         }
@@ -305,7 +645,10 @@ def mostrar_bd():
     conexion = sqlite3.connect(DB_PATH)
     cursor = conexion.cursor()
 
-    cursor.execute("SELECT * FROM estaciones")
+    cursor.execute("""
+        SELECT ID, Location, Sector, Status, Flow, Accum, Operator
+        FROM estaciones
+    """)
 
     estaciones_bd = cursor.fetchall()
 
@@ -337,167 +680,533 @@ def operario_existe(id_operario):
     conexion.close()
     return existe
 
-def iniciar_riego_bd(id_estacion, id_operario, limite):
-    # Se llama cuando el engine confirma que ha abierto la electroválvula (RIEGO_INICIO)
+@contextmanager
+def transaccion():
+    # Transacción de escritura en su propia conexión: o se guarda todo o no se guarda nada.
+    # Así un evento que falla a medias se puede reintentar sin duplicar nada.
     conexion = sqlite3.connect(DB_PATH)
-    cursor = conexion.cursor()
-    # Un riego anterior de esta estación que nunca recibió su fin ya no va a llegar
-    cursor.execute("""
-        UPDATE riegos
-        SET Fin = ?, Motivo = 'SIN_CIERRE'
-        WHERE Estacion = ? AND Fin IS NULL
-    """, (ahora(), id_estacion))
-    cursor.execute("""
-        INSERT INTO riegos (Estacion, Operario, Inicio, Limite)
-        VALUES (?, ?, ?, ?)
-    """, (id_estacion, id_operario, ahora(), limite))
-    cursor.execute("""
-        UPDATE estaciones
-        SET Status = 'WATERING', Flow = 0, Accum = 0, Operator = ?
-        WHERE ID = ?
-    """, (id_operario, id_estacion))
-    conexion.commit()
-    conexion.close()
+    try:
+        conexion.execute("BEGIN IMMEDIATE")
+        yield conexion
+        conexion.commit()
+    except BaseException:
+        conexion.rollback()
+        raise
+    finally:
+        conexion.close()
 
-def actualizar_telemetria_bd(id_estacion, caudal, volumen):
-    # Se llama cada segundo durante el riego (TELEMETRIA)
-    conexion = sqlite3.connect(DB_PATH)
-    cursor = conexion.cursor()
-    cursor.execute("""
-        UPDATE estaciones
-        SET Flow = ?, Accum = ?
-        WHERE ID = ?
-    """, (caudal, volumen, id_estacion))
-    conexion.commit()
-    conexion.close()
 
-def finalizar_riego_bd(id_estacion, volumen, duracion, motivo):
-    # Cierra el riego abierto de la estación y devuelve su resumen (o None si no había)
-    conexion = sqlite3.connect(DB_PATH)
-    cursor = conexion.cursor()
-    cursor.execute("""
-        SELECT ID, Operario, Inicio, Limite FROM riegos
-        WHERE Estacion = ? AND Fin IS NULL
-        ORDER BY ID DESC
-    """, (id_estacion,))
-    fila = cursor.fetchone()
+def _alerta_climatica_activa(conexion, id_estacion):
+    return conexion.execute(
+        "SELECT 1 FROM wm_weather_alerts WHERE StationID = ?",
+        (id_estacion,),
+    ).fetchone() is not None
 
-    resumen = None
-    if fila is not None:
-        id_riego, id_operario, inicio, limite = fila
-        cursor.execute("""
+
+def _aplicar_bloqueo_alerta_climatica(id_estacion):
+    aplicar_bloqueo = False
+    with lock_estaciones:
+        estacion = estaciones.get(id_estacion)
+        if estacion is None:
+            return False
+        with transaccion() as c:
+            if (
+                _alerta_climatica_activa(c, id_estacion)
+                and estacion["estado"] == "AVAILABLE"
+                and not estacion["bloqueada"]
+                and not estacion.get("riego_pendiente", False)
+                and c.execute(
+                    "SELECT 1 FROM riegos WHERE Estacion = ? AND Fin IS NULL",
+                    (id_estacion,),
+                ).fetchone() is None
+            ):
+                c.execute(
+                    "UPDATE estaciones SET Status = 'STOPPED' WHERE ID = ?",
+                    (id_estacion,),
+                )
+                c.execute(
+                    "UPDATE wm_weather_alerts SET BlockApplied = 1 WHERE StationID = ?",
+                    (id_estacion,),
+                )
+                estacion["estado"] = "STOPPED"
+                aplicar_bloqueo = True
+    if aplicar_bloqueo:
+        return enviar_orden(id_estacion, f"BLOQUEAR#{id_estacion}")
+    return False
+
+
+def _cancelar_alerta_climatica(id_estacion):
+    alerta_encontrada = False
+    reactivar = False
+    orden_entregada = None
+    with lock_estaciones:
+        estacion = estaciones.get(id_estacion)
+        with transaccion() as c:
+            alerta = c.execute(
+                "SELECT BlockApplied FROM wm_weather_alerts WHERE StationID = ?",
+                (id_estacion,),
+            ).fetchone()
+            if alerta is not None:
+                alerta_encontrada = True
+                c.execute("DELETE FROM wm_weather_alerts WHERE StationID = ?", (id_estacion,))
+                if (
+                    alerta[0]
+                    and estacion is not None
+                    and not estacion["bloqueada"]
+                    and estacion["estado"] == "STOPPED"
+                    and not estacion.get("riego_pendiente", False)
+                    and c.execute(
+                        "SELECT 1 FROM riegos WHERE Estacion = ? AND Fin IS NULL",
+                        (id_estacion,),
+                    ).fetchone() is None
+                    and estacion_registrada_en(c, id_estacion)
+                ):
+                    c.execute(
+                        "UPDATE estaciones SET Status = 'AVAILABLE' WHERE ID = ?",
+                        (id_estacion,),
+                    )
+                    estacion["estado"] = "AVAILABLE"
+                    reactivar = True
+    if reactivar:
+        orden_entregada = enviar_orden(id_estacion, f"ACTIVAR#{id_estacion}")
+    return alerta_encontrada, reactivar, orden_entregada
+
+
+@contextmanager
+def _transaccion_de(conexion):
+    # Usa la transacción que ya está abierta o crea una nueva
+    if conexion is not None:
+        yield conexion
+    else:
+        with transaccion() as nueva:
+            yield nueva
+
+def iniciar_riego_bd(id_estacion, id_operario, limite, estacion_conectada=True, conexion=None):
+    # Se llama cuando el engine confirma que ha abierto la electroválvula (RIEGO_INICIO).
+    # Si la estación está OFFLINE el riego se guarda, pero su fila no pasa a WATERING
+    # (el panel la muestra Desconectada y la BD tiene que decir lo mismo).
+    with _transaccion_de(conexion) as c:
+        # Un riego anterior de esta estación que nunca recibió su fin ya no va a llegar
+        c.execute("""
             UPDATE riegos
-            SET Fin = ?, Volumen = ?, Duracion = ?, Motivo = ?
-            WHERE ID = ?
-        """, (ahora(), volumen, duracion, motivo, id_riego))
-        resumen = {
-            "riego": id_riego,
-            "estacion": id_estacion,
-            "operario": id_operario,
-            "inicio": inicio,
-            "limite": limite,
-            "volumen": volumen,
-            "duracion": duracion,
-            "motivo": motivo
-        }
+            SET Fin = ?, Motivo = 'SIN_CIERRE'
+            WHERE Estacion = ? AND Fin IS NULL
+        """, (ahora(), id_estacion))
+        c.execute("""
+            INSERT INTO riegos (Estacion, Operario, Inicio, Limite)
+            VALUES (?, ?, ?, ?)
+        """, (id_estacion, id_operario, ahora(), limite))
+        if estacion_conectada:
+            c.execute("""
+                UPDATE estaciones
+                SET Status = 'WATERING', Flow = 0, Accum = 0, Operator = ?
+                WHERE ID = ?
+            """, (id_operario, id_estacion))
 
-    cursor.execute("""
-        UPDATE estaciones
-        SET Flow = NULL, Accum = NULL, Operator = NULL
-        WHERE ID = ?
-    """, (id_estacion,))
-    conexion.commit()
-    conexion.close()
+def actualizar_telemetria_bd(id_estacion, caudal, volumen, estado=None, operario=None, conexion=None):
+    # Se llama cada segundo durante el riego (TELEMETRIA). Con `estado` también se cambia
+    # el Status en la misma transacción (estación que seguía regando al volver a conectar)
+    # y con `operario` se guarda quién riega, para que la BD diga lo mismo que el panel.
+    with _transaccion_de(conexion) as c:
+        if estado is None:
+            c.execute("UPDATE estaciones SET Flow = ?, Accum = ? WHERE ID = ?", (caudal, volumen, id_estacion))
+        else:
+            c.execute("UPDATE estaciones SET Flow = ?, Accum = ?, Status = ?, Operator = ? WHERE ID = ?",
+                      (caudal, volumen, estado, operario, id_estacion))
+
+def finalizar_riego_bd(id_estacion, volumen, duracion, motivo, id_riego=None, conexion=None):
+    # Cierra el riego abierto de la estación y devuelve su resumen (o None si no había).
+    # Con id_riego solo cierra ESE riego (el cierre provisional no puede llevarse por delante
+    # un riego nuevo). Los datos de la fila de la estación solo se limpian cuando ya no
+    # queda ningún riego abierto: si no, se borrarían los del riego que esté en marcha.
+    with _transaccion_de(conexion) as c:
+        if id_riego is None:
+            fila = c.execute("""
+                SELECT ID, Operario, Inicio, Limite FROM riegos
+                WHERE Estacion = ? AND Fin IS NULL
+                ORDER BY ID DESC
+            """, (id_estacion,)).fetchone()
+        else:
+            fila = c.execute("""
+                SELECT ID, Operario, Inicio, Limite FROM riegos
+                WHERE ID = ? AND Estacion = ? AND Fin IS NULL
+            """, (id_riego, id_estacion)).fetchone()
+
+        resumen = None
+        if fila is not None:
+            id_riego, id_operario, inicio, limite = fila
+            c.execute("""
+                UPDATE riegos
+                SET Fin = ?, Volumen = ?, Duracion = ?, Motivo = ?
+                WHERE ID = ?
+            """, (ahora(), volumen, duracion, motivo, id_riego))
+            resumen = {
+                "riego": id_riego,
+                "estacion": id_estacion,
+                "operario": id_operario,
+                "inicio": inicio,
+                "limite": limite,
+                "volumen": volumen,
+                "duracion": duracion,
+                "motivo": motivo
+            }
+
+        if c.execute("SELECT 1 FROM riegos WHERE Estacion = ? AND Fin IS NULL", (id_estacion,)).fetchone() is None:
+            c.execute("""
+                UPDATE estaciones
+                SET Flow = NULL, Accum = NULL, Operator = NULL
+                WHERE ID = ?
+            """, (id_estacion,))
     return resumen
 
-def corregir_riego_bd(id_estacion, volumen, duracion, motivo):
+def corregir_riego_bd(id_estacion, volumen, duracion, motivo, conexion=None):
     # El último riego de la estación lo cerró la central sin datos del engine
     # (AVERIA o DESCONEXION) y ahora llega el RIEGO_FIN real: se guardan sus datos.
     # Devuelve True si había un riego que corregir.
-    conexion = sqlite3.connect(DB_PATH)
-    cursor = conexion.cursor()
-    cursor.execute("SELECT ID, Motivo FROM riegos WHERE Estacion = ? ORDER BY ID DESC", (id_estacion,))
-    fila = cursor.fetchone()
-    corregido = fila is not None and fila[1] in CIERRES_PROVISIONALES
-    if corregido:
-        cursor.execute("""
-            UPDATE riegos
-            SET Volumen = ?, Duracion = ?, Motivo = ?
-            WHERE ID = ?
-        """, (volumen, duracion, f"{fila[1]}/{motivo}", fila[0]))
-        conexion.commit()
-    conexion.close()
+    with _transaccion_de(conexion) as c:
+        fila = c.execute("SELECT ID, Motivo FROM riegos WHERE Estacion = ? ORDER BY ID DESC", (id_estacion,)).fetchone()
+        corregido = fila is not None and fila[1] in CIERRES_PROVISIONALES
+        if corregido:
+            c.execute("""
+                UPDATE riegos
+                SET Volumen = ?, Duracion = ?, Motivo = ?
+                WHERE ID = ?
+            """, (volumen, duracion, f"{fila[1]}/{motivo}", fila[0]))
     return corregido
 
-def operario_riego_abierto(id_estacion):
+def operario_riego_abierto(id_estacion, conexion=None):
     # Operario del riego que la BD tiene abierto en la estación (o None)
+    if conexion is not None:
+        fila = conexion.execute(
+            "SELECT Operario FROM riegos WHERE Estacion = ? AND Fin IS NULL ORDER BY ID DESC",
+            (id_estacion,)).fetchone()
+        return fila[0] if fila else None
     conexion = sqlite3.connect(DB_PATH)
-    cursor = conexion.cursor()
-    cursor.execute("SELECT Operario FROM riegos WHERE Estacion = ? AND Fin IS NULL ORDER BY ID DESC", (id_estacion,))
-    fila = cursor.fetchone()
-    conexion.close()
+    try:
+        fila = conexion.execute("SELECT Operario FROM riegos WHERE Estacion = ? AND Fin IS NULL ORDER BY ID DESC", (id_estacion,)).fetchone()
+    finally:
+        conexion.close()
     return fila[0] if fila else None
+
+def id_riego_abierto(id_estacion):
+    # ID del riego que la BD tiene abierto en la estación (o None)
+    conexion = sqlite3.connect(DB_PATH)
+    try:
+        fila = conexion.execute("SELECT ID FROM riegos WHERE Estacion = ? AND Fin IS NULL ORDER BY ID DESC", (id_estacion,)).fetchone()
+    finally:
+        conexion.close()
+    return fila[0] if fila else None
+
+def estado_registro(id_estacion):
+    # Estado de la estación en Registry (REGISTERED, DEREGISTERED...) o None si no existe
+    conexion = sqlite3.connect(DB_PATH)
+    try:
+        fila = conexion.execute("SELECT RegistryStatus FROM estaciones WHERE ID = ?", (id_estacion,)).fetchone()
+    finally:
+        conexion.close()
+    return fila[0] if fila else None
+
+def estacion_registrada_en(conexion, id_estacion):
+    fila = conexion.execute(
+        "SELECT RegistryStatus FROM estaciones WHERE ID = ?", (id_estacion,)).fetchone()
+    return fila is not None and fila[0] == "REGISTERED"
+
+def estacion_tiene_clave(conexion, id_estacion):
+    return conexion.execute(
+        "SELECT 1 FROM station_keys WHERE StationID = ?", (id_estacion,)).fetchone() is not None
+
+def marcar_evento_criptografico(conexion, datos_replay):
+    if datos_replay is None:
+        return True
+    return wm_security.mark_message_seen_in(conexion, *datos_replay)
+
+def riego_legitimo(conexion, id_estacion, id_operario):
+    # Un RIEGO_FIN solo vale si esa estación tiene un riego que cerrar (abierto) o corregir
+    # (cerrado por la central sin datos) y el operario es el de ese riego.
+    # Devuelve ("ABIERTO" | "CORREGIBLE" | None, motivo del rechazo).
+    abierto = conexion.execute(
+        "SELECT Operario FROM riegos WHERE Estacion = ? AND Fin IS NULL ORDER BY ID DESC", (id_estacion,)).fetchone()
+    if abierto is not None:
+        if abierto[0] == id_operario:
+            return "ABIERTO", ""
+        return None, "el operario no es el del riego en curso"
+    ultimo = conexion.execute(
+        "SELECT Operario, Motivo FROM riegos WHERE Estacion = ? ORDER BY ID DESC", (id_estacion,)).fetchone()
+    if ultimo is not None and ultimo[1] in CIERRES_PROVISIONALES:
+        if ultimo[0] == id_operario:
+            return "CORREGIBLE", ""
+        return None, "el operario no es el del último riego"
+    return None, "la estación no tiene ningún riego que cerrar o corregir"
+
+def asegurar_estacion_en_memoria(id_estacion):
+    # Una estación dada de alta en Registry mientras la central estaba en marcha no está en el
+    # diccionario hasta que su monitor se conecta, pero su engine ya puede publicar eventos.
+    # Devuelve False si no existe en la BD.
+    with lock_estaciones:
+        if id_estacion in estaciones:
+            return True
+        conexion = sqlite3.connect(DB_PATH)
+        try:
+            fila = conexion.execute("""
+                SELECT e.Location, e.Sector, e.Status,
+                       NOT EXISTS (
+                           SELECT 1 FROM station_keys k WHERE k.StationID = e.ID
+                       )
+                FROM estaciones e WHERE e.ID = ?
+            """, (id_estacion,)).fetchone()
+        finally:
+            conexion.close()
+        if fila is None:
+            return False
+        estaciones[id_estacion] = {
+            "id": id_estacion,
+            "ubicacion": fila[0],
+            "sector": _parsear_sector(fila[1]),
+            "estado": fila[2] if fila[2] == "STOPPED" and fila[3] else "OFFLINE",
+            "bloqueada": False,
+            "clave_revocada": fila[2] == "STOPPED" and bool(fila[3]),
+            "addr": None,
+            "conn": None
+        }
+        return True
+
+def estacion_activa(id_estacion):
+    # Registrada y activa (no dada de baja) en Registry. Ya NO depende de que su monitor
+    # tenga ahora una conexión TCP con la central.
+    if estado_registro(id_estacion) != "REGISTERED":
+        return False
+    return asegurar_estacion_en_memoria(id_estacion)
 
 ########## EVENTOS DE RIEGO QUE ENVÍA EL ENGINE POR KAFKA ##########
 # Las llama escuchar_eventos al recibir RIEGO_INICIO, TELEMETRIA y RIEGO_FIN de WM_WS_E.
 # Además de la BD actualizan el diccionario, que es lo que pinta el panel.
 
-def riego_iniciado(id_estacion, id_operario, limite):
+def riego_iniciado(id_estacion, id_operario, limite, crypto_session_id=None,
+                   replay_info=None):
+    if not asegurar_estacion_en_memoria(id_estacion):
+        log(f"[KAFKA] RIEGO_INICIO de la estación desconocida '{_limpiar(id_estacion)}' rechazado")
+        _auditar_evento_ws(
+            id_estacion, "IRRIGATION_START", "REJECTED",
+            "Inicio de riego rechazado para estación desconocida",
+            details={"operator_id": id_operario, "limit_seconds": limite},
+            transport="Kafka",
+        )
+        return
     with lock_estaciones:
-        if id_estacion not in estaciones:
-            return
         estacion = estaciones[id_estacion]
-        # Si el monitor no está conectado (evento atrasado tras reiniciar la central)
-        # se guarda el riego pero la estación sigue Desconectada en el panel
-        if estacion["estado"] != "OFFLINE":
+        if estacion.get("clave_revocada", False):
+            log(f"[AUTH] RIEGO_INICIO de '{_limpiar(id_estacion)}' rechazado: clave revocada")
+            return
+        estado_anterior = estacion["estado"]
+        addr = estacion.get("addr")
+        # Si el monitor no está conectado (evento atrasado tras reiniciar la central) el riego
+        # se guarda, pero la estación sigue Desconectada en memoria, panel y BD
+        conectada = estacion["estado"] != "OFFLINE"
+        # La baja de Registry y el inicio quedan serializados por la transacción inmediata.
+        with transaccion() as c:
+            if not marcar_evento_criptografico(c, replay_info):
+                return
+            if not estacion_registrada_en(c, id_estacion):
+                log(f"[AUTH] RIEGO_INICIO de '{_limpiar(id_estacion)}' rechazado: no está registrada")
+                return
+            if (
+                crypto_session_id is not None
+                and not _sesion_criptografica_vigente(c, id_estacion, crypto_session_id)
+            ):
+                log(f"[AUTH] RIEGO_INICIO de '{_limpiar(id_estacion)}' rechazado: sesión obsoleta")
+                return
+            iniciar_riego_bd(id_estacion, id_operario, limite, conectada, conexion=c)
+        if conectada:
             estacion["estado"] = "WATERING"
-        estacion["flow"] = 0.0
-        estacion["accum"] = 0.0
-        estacion["operator"] = id_operario
+            estacion["flow"] = 0.0
+            estacion["accum"] = 0.0
+            estacion["operator"] = id_operario
+        estacion["riego_pendiente"] = False
         estacion["inicio"] = time.time()
         bloqueada = estacion["bloqueada"]
-        iniciar_riego_bd(id_estacion, id_operario, limite)
     log(f"[RIEGO] '{id_estacion}' empieza a regar. Operario: {id_operario}, límite {limite} s")
+    _auditar_evento_ws(
+        id_estacion, "IRRIGATION_START", "ACCEPTED",
+        "La estación inició un riego",
+        addr=addr,
+        details={
+            "operator_id": id_operario,
+            "limit_seconds": limite,
+            "previous_state": estado_anterior,
+            "new_state": "WATERING" if conectada else estado_anterior,
+        },
+        transport="Kafka",
+    )
     notificar_operario(id_operario, f"INICIO#{id_operario}#{id_estacion}#{limite}")
     # Un engine reiniciado no sabe que estaba bloqueado y puede regar a mano: se le recuerda
     if bloqueada:
         log(f"[BLOQUEO] '{id_estacion}' está bloqueada: se repite la orden")
         enviar_orden(id_estacion, f"BLOQUEAR#{id_estacion}")
 
-def telemetria_recibida(id_estacion, caudal, volumen):
+def telemetria_recibida(id_estacion, caudal, volumen, crypto_session_id=None,
+                        replay_info=None):
+    if not asegurar_estacion_en_memoria(id_estacion):
+        log(f"[KAFKA] TELEMETRIA de la estación desconocida '{_limpiar(id_estacion)}' rechazada")
+        return
     with lock_estaciones:
-        if id_estacion not in estaciones:
-            return
         estacion = estaciones[id_estacion]
-        estacion["flow"] = caudal
-        estacion["accum"] = volumen
-        # El monitor se ha vuelto a registrar (AVAILABLE) mientras el engine seguía
-        # regando, o la central se reinició a mitad del riego: el estado real es WATERING
-        if estacion["estado"] == "AVAILABLE":
-            estacion["estado"] = "WATERING"
-            modificar_estado(id_estacion, "WATERING")
-        if not estacion.get("operator"):
-            estacion["operator"] = operario_riego_abierto(id_estacion)
-        id_operario = estacion.get("operator")
-    actualizar_telemetria_bd(id_estacion, caudal, volumen)
+        if estacion.get("clave_revocada", False):
+            log(f"[AUTH] TELEMETRIA de '{_limpiar(id_estacion)}' rechazada: clave revocada")
+            return
+        offline = estacion["estado"] == "OFFLINE"
+        estado_anterior = estacion["estado"]
+        addr = estacion.get("addr")
+        vuelve_a_regar = False
+        with transaccion() as c:
+            if not marcar_evento_criptografico(c, replay_info):
+                return
+            if not estacion_registrada_en(c, id_estacion):
+                log(f"[AUTH] TELEMETRIA de '{_limpiar(id_estacion)}' rechazada: no está registrada")
+                return
+            if (
+                crypto_session_id is not None
+                and not _sesion_criptografica_vigente(c, id_estacion, crypto_session_id)
+            ):
+                log(f"[AUTH] TELEMETRIA de '{_limpiar(id_estacion)}' rechazada: sesión obsoleta")
+                return
+            operario_bd = operario_riego_abierto(id_estacion, conexion=c)
+            if operario_bd is None:
+                # La telemetría solo existe dentro de un riego: sin riego abierto no se toca nada
+                log(f"[KAFKA] TELEMETRIA de '{id_estacion}' ignorada: no hay ningún riego abierto")
+                return
+            if offline:
+                # La telemetría atrasada se reenvía sin cambiar el estado desconectado.
+                id_operario = operario_bd
+            else:
+                vuelve_a_regar = estacion["estado"] == "AVAILABLE"
+                id_operario = estacion.get("operator") or operario_bd
+                actualizar_telemetria_bd(id_estacion, caudal, volumen,
+                                         "WATERING" if vuelve_a_regar else None,
+                                         id_operario, conexion=c)
+        if not offline:
+            estacion["flow"] = caudal
+            estacion["accum"] = volumen
+            estacion["operator"] = id_operario
+            if vuelve_a_regar:
+                estacion["estado"] = "WATERING"
+    if vuelve_a_regar:
+        _auditar_evento_ws(
+            id_estacion, "WS_STATE_CHANGED", "CHANGED",
+            "La estación reanudó el estado de riego",
+            addr=addr,
+            details={"previous_state": estado_anterior, "new_state": "WATERING"},
+            transport="Kafka",
+        )
     # Cada operario solo recibe los datos de la estación que le está regando (punto 10)
     if id_operario:
         notificar_operario(id_operario, f"TELEMETRIA#{id_operario}#{id_estacion}#{caudal}#{volumen}")
 
-def riego_finalizado(id_estacion, id_operario, volumen, duracion, motivo):
+def riego_finalizado(id_estacion, id_operario, volumen, duracion, motivo,
+                     crypto_session_id=None, replay_info=None):
+    # Un RIEGO_FIN se acepta aunque la estación esté dada de baja (el engine puede estar
+    # terminando un riego legítimo), pero solo si esa estación tiene un riego que cerrar o
+    # corregir. Todo se hace en una sola transacción y solo sobre la estación del evento.
+    if not asegurar_estacion_en_memoria(id_estacion):
+        log(f"[KAFKA] RIEGO_FIN de la estación desconocida '{_limpiar(id_estacion)}' rechazado")
+        _auditar_evento_ws(
+            id_estacion, "IRRIGATION_FINISH", "REJECTED",
+            "Fin de riego rechazado para estación desconocida",
+            details={"operator_id": id_operario, "reason": motivo},
+            transport="Kafka",
+        )
+        return None
+    resumen = None
+    corregido = False
+    addr = None
+    estado_anterior = None
+    aplicar_bloqueo_climatico = False
     with lock_estaciones:
-        if id_estacion not in estaciones:
-            return None
         estacion = estaciones[id_estacion]
-        resumen = finalizar_riego_bd(id_estacion, volumen, duracion, motivo)
-        if resumen is None and corregir_riego_bd(id_estacion, volumen, duracion, motivo):
-            log(f"[RIEGO] '{id_estacion}': llega el fin real de un riego que la central había cerrado sin datos")
-        estacion["flow"] = estacion["accum"] = estacion["operator"] = None
-        # Vuelve a reposo salvo que la haya cambiado otro evento (fuga, bloqueo, desconexión)
-        if estacion["estado"] == "WATERING":
-            estacion["estado"] = "STOPPED" if estacion["bloqueada"] else "AVAILABLE"
-            modificar_estado(id_estacion, estacion["estado"])
+        addr = estacion.get("addr")
+        estado_anterior = estacion["estado"]
+        tipo, rechazo = None, ""
+        quedan_abiertos = False
+        nuevo_estado = None
+        with transaccion() as c:
+            if not marcar_evento_criptografico(c, replay_info):
+                return None
+            if (
+                crypto_session_id is not None
+                and not _sesion_criptografica_vigente(
+                    c, id_estacion, crypto_session_id, permitir_deregistrada=True)
+            ):
+                rechazo = "sesión obsoleta o clave revocada"
+            registro = c.execute("SELECT RegistryStatus FROM estaciones WHERE ID = ?", (id_estacion,)).fetchone()
+            if rechazo:
+                pass
+            elif registro is None or registro[0] not in ("REGISTERED", "DEREGISTERED"):
+                rechazo = "la estación no está registrada"
+            else:
+                tipo, rechazo = riego_legitimo(c, id_estacion, id_operario)
+            if tipo == "ABIERTO":
+                resumen = finalizar_riego_bd(id_estacion, volumen, duracion, motivo, conexion=c)
+            elif tipo == "CORREGIBLE":
+                corregido = corregir_riego_bd(id_estacion, volumen, duracion, motivo, conexion=c)
+            if tipo is not None:
+                quedan_abiertos = c.execute(
+                    "SELECT 1 FROM riegos WHERE Estacion = ? AND Fin IS NULL", (id_estacion,)).fetchone() is not None
+                if not quedan_abiertos:
+                    c.execute("UPDATE estaciones SET Flow = NULL, Accum = NULL, Operator = NULL WHERE ID = ?", (id_estacion,))
+                    # Vuelve a reposo salvo que la haya cambiado otro evento (fuga, bloqueo, desconexión)
+                    if estacion["estado"] == "WATERING":
+                        alerta_activa = _alerta_climatica_activa(c, id_estacion)
+                        nuevo_estado = (
+                            "STOPPED"
+                            if estacion["bloqueada"] or alerta_activa
+                            else "AVAILABLE"
+                        )
+                        c.execute("UPDATE estaciones SET Status = ? WHERE ID = ?", (nuevo_estado, id_estacion))
+                        if alerta_activa and not estacion["bloqueada"]:
+                            c.execute(
+                                "UPDATE wm_weather_alerts SET BlockApplied = 1 WHERE StationID = ?",
+                                (id_estacion,),
+                            )
+                            aplicar_bloqueo_climatico = True
+        # La BD ya está confirmada: ahora la memoria. Si queda otro riego abierto (uno nuevo
+        # mientras llegaba el fin de uno cerrado por la central) sus datos no se tocan.
+        if tipo is not None and not quedan_abiertos:
+            estacion["flow"] = estacion["accum"] = estacion["operator"] = estacion["inicio"] = None
+            estacion["riego_pendiente"] = False
+            if nuevo_estado is not None:
+                estacion["estado"] = nuevo_estado
+    if tipo is None:
+        log(f"[KAFKA] RIEGO_FIN de '{_limpiar(id_estacion)}' rechazado: {rechazo}")
+        _auditar_evento_ws(
+            id_estacion, "IRRIGATION_FINISH", "REJECTED",
+            "Fin de riego rechazado",
+            addr=addr,
+            details={
+                "operator_id": id_operario,
+                "reason": rechazo,
+                "result_code": "INVALID_IRRIGATION_FINISH",
+            },
+            transport="Kafka",
+        )
+        return None
+    if corregido:
+        log(f"[RIEGO] '{id_estacion}': llega el fin real de un riego que la central había cerrado sin datos")
     log(f"[RIEGO] '{id_estacion}' termina ({motivo}): {volumen} l en {duracion} s")
+    if aplicar_bloqueo_climatico:
+        enviar_orden(id_estacion, f"BLOQUEAR#{id_estacion}")
+    _auditar_evento_ws(
+        id_estacion, "IRRIGATION_FINISH", "ACCEPTED",
+        "La estación finalizó un riego",
+        addr=addr,
+        details={
+            "operator_id": id_operario,
+            "volume_l": volumen,
+            "duration_seconds": duracion,
+            "reason": motivo,
+            "previous_state": estado_anterior,
+            "new_state": nuevo_estado or estado_anterior,
+        },
+        transport="Kafka",
+    )
     # Resumen final para el operario que pidió el riego (punto 8)
     notificar_operario(id_operario, f"RESUMEN#{id_operario}#{id_estacion}#{volumen}#{duracion}#{motivo}")
     return resumen
@@ -509,11 +1218,33 @@ def riego_interrumpido(estacion, motivo):
     inicio = estacion.get("inicio")
     duracion = int(time.time() - inicio) if inicio else None    # hasta ahora, no hasta el cierre
     datos = (estacion["id"], estacion.get("operator"), estacion.get("accum"), duracion, motivo)
-    estacion["flow"] = estacion["accum"] = estacion["operator"] = None
-    threading.Timer(ESPERA_RIEGO_FIN, cierre_provisional, args=datos).start()
+    estacion["flow"] = estacion["accum"] = estacion["operator"] = estacion["inicio"] = None
+    # El cierre provisional se limita a ESTE riego: si en esos segundos empieza otro, no se toca
+    try:
+        id_riego = id_riego_abierto(estacion["id"])
+    except sqlite3.Error:
+        id_riego = None         # no se sabe cuál es: al vencer se cierra el que esté abierto
+    else:
+        if id_riego is None:
+            return              # no hay riego abierto que cerrar
+    temporizador = threading.Timer(ESPERA_RIEGO_FIN, cierre_provisional, args=datos, kwargs={"id_riego": id_riego})
+    temporizador.daemon = True
+    temporizador.start()
 
-def cierre_provisional(id_estacion, id_operario, volumen, duracion, motivo):
-    resumen = finalizar_riego_bd(id_estacion, volumen, duracion, motivo)
+def cierre_provisional(id_estacion, id_operario, volumen, duracion, motivo, id_riego=None):
+    try:
+        resumen = finalizar_riego_bd(id_estacion, volumen, duracion, motivo, id_riego=id_riego)
+    except sqlite3.Error as e:
+        log(f"[RIEGO] ERROR de BD al cerrar el riego de '{id_estacion}' ({type(e).__name__}); queda abierto hasta su RIEGO_FIN")
+        _auditar_evento_ws(
+            id_estacion, "DATABASE_ERROR", "FAILED",
+            "No se pudo cerrar el riego provisional",
+            details={
+                "error_type": type(e).__name__,
+                "database_persisted": False,
+            },
+        )
+        return
     if resumen is None:
         return      # el RIEGO_FIN del engine ya ha cerrado el riego
     volumen_txt = f"{volumen:.2f}" if volumen is not None else "-"
@@ -550,13 +1281,98 @@ def conectar_kafka(bootstrap):
     threading.Thread(target=escuchar_peticiones, args=(bootstrap,), daemon=True).start()
 
 def publicar(topic, clave, mensaje):
+    if topic == TOPIC_ORDENES:
+        return enviar_orden(clave, mensaje)
+    if topic == TOPIC_EVENTOS:
+        log("[KAFKA] Se rechaza publicar directamente en el topic de eventos")
+        return False
     if productor is None:
-        log(f"[KAFKA] ERROR: sin conexión con el broker, no se envía {mensaje}")
+        log(f"[KAFKA] ERROR: sin conexión con el broker para el topic '{topic}'")
         return
     try:
         productor.send(topic, key=clave.encode(FORMAT), value=mensaje.encode(FORMAT))
     except Exception as e:
-        log(f"[KAFKA] ERROR al enviar {mensaje}: {e}")
+        log(f"[KAFKA] ERROR al publicar en '{topic}' ({type(e).__name__})")
+
+
+def _es_sobre_cifrado(mensaje):
+    if isinstance(mensaje, bytes):
+        encoded = mensaje
+    elif isinstance(mensaje, str):
+        try:
+            encoded = mensaje.encode("ascii")
+        except UnicodeEncodeError:
+            return False
+    else:
+        return False
+    try:
+        wm_security.peek_envelope(encoded)
+    except wm_security.MessageSecurityError:
+        return False
+    return True
+
+
+def enviar_orden(id_estacion, orden):
+    # La orden y la revocación se serializan con lock_estaciones. Solo se conserva la
+    # clave en memoria local durante el cifrado; nunca se publica contenido en claro.
+    try:
+        if _es_sobre_cifrado(orden):
+            raise wm_security.MessageSecurityError(
+                "refusing to encrypt an already-encrypted order")
+        with lock_estaciones:
+            estacion = estaciones.get(id_estacion)
+            if estacion is not None and estacion.get("clave_revocada", False):
+                log(f"[ORDEN] No se envía a '{_limpiar(id_estacion)}': clave revocada")
+                return False
+            if orden.startswith("REGAR#") and (
+                    estacion is None
+                    or estacion.get("estado") != "AVAILABLE"
+                    or estacion.get("bloqueada", False)
+                    or estacion.get("riego_pendiente", False)):
+                log(f"[ORDEN] No se envía riego a '{_limpiar(id_estacion)}': estación fuera de servicio")
+                return False
+            with transaccion() as c:
+                if not estacion_registrada_en(c, id_estacion):
+                    log(f"[ORDEN] No se envía a '{_limpiar(id_estacion)}': no está registrada")
+                    return False
+                if orden.startswith("REGAR#") and _alerta_climatica_activa(c, id_estacion):
+                    log(f"[ORDEN] No se envía riego a '{_limpiar(id_estacion)}': alerta climática activa")
+                    return False
+                if not estacion_tiene_clave(c, id_estacion):
+                    log(f"[ORDEN] No se envía a '{_limpiar(id_estacion)}': no tiene clave vigente")
+                    return False
+                clave = _obtener_clave_estacion(c, id_estacion)
+                session_row = c.execute(
+                    "SELECT SessionID FROM wm_station_crypto_sessions WHERE StationID = ?",
+                    (id_estacion,),
+                ).fetchone()
+                if session_row is None:
+                    session_id = _obtener_sesion_criptografica(c, id_estacion)
+                else:
+                    session_id = session_row[0]
+            if productor is None:
+                log(f"[KAFKA] ERROR: sin conexión con el broker, no se envía orden a '{id_estacion}'")
+                return False
+            channel = f"kafka:{TOPIC_ORDENES}"
+            direction = "central->engine"
+            sequence = wm_security.next_sequence(
+                DB_PATH, id_estacion, str(session_id), channel, direction)
+            encrypted = wm_security.seal_message(
+                clave, id_estacion, str(session_id), channel, direction,
+                sequence, orden,
+            )
+            productor.send(
+                TOPIC_ORDENES, key=id_estacion.encode(FORMAT), value=encrypted)
+            if orden.startswith("REGAR#") and estacion is not None:
+                estacion["riego_pendiente"] = True
+    except sqlite3.Error as e:
+        log(f"[ORDEN] No se pudo verificar el registro de '{_limpiar(id_estacion)}' ({type(e).__name__})")
+        return False
+    except Exception as e:
+        log(f"[KAFKA] ERROR al enviar orden a '{_limpiar(id_estacion)}' ({type(e).__name__})")
+        return False
+    log(f"[ORDEN -> {_limpiar(id_estacion)}] mensaje operativo cifrado enviado")
+    return True
 
 def notificar_operario(id_operario, mensaje):
     # Mensajes para WM_FO. Los riegos de la central o del menú del engine no tienen FO.
@@ -573,31 +1389,259 @@ def crear_consumidor(topic, bootstrap):
                          session_timeout_ms=SESION_KAFKA_MS, heartbeat_interval_ms=SESION_KAFKA_MS // 3)
 
 def escuchar_eventos(bootstrap):
-    # Eventos de los engines. Los que llegaron con la central caída (RIEGO_FIN de
-    # riegos que estaban en marcha) se procesan ahora y cierran el riego con los datos reales.
-    consumidor = crear_consumidor(TOPIC_EVENTOS, bootstrap)
+    # El hilo no muere: si el broker o el consumidor fallan se vuelve a crear tras una pausa.
+    # Los eventos solo los valida procesar_evento (Registry), no una conexión TCP del monitor.
+    while not parar_hilos.is_set():
+        consumidor = None
+        try:
+            consumidor = crear_consumidor(TOPIC_EVENTOS, bootstrap)
+            consumir_eventos(consumidor)
+        except Exception as e:
+            log(f"[KAFKA] ERROR en el consumidor de eventos ({type(e).__name__}): se reintenta en {REINTENTO_KAFKA}s")
+        finally:
+            if consumidor is not None:
+                try:
+                    consumidor.close(autocommit=False)   # nada se confirma al cerrar
+                except Exception:
+                    pass
+        parar_hilos.wait(REINTENTO_KAFKA)
+
+def consumir_eventos(consumidor):
+    # Solo se confirma (commit) un evento ya procesado. Si no se puede procesar se vuelve a
+    # leer el MISMO evento (seek) tras una pausa creciente: confirmar uno posterior habría
+    # confirmado también el pendiente y se perdería.
+    espera = ESPERA_EVENTO_PENDIENTE
     for registro in consumidor:
-        procesar_evento(registro)
-        consumidor.commit()
+        if parar_hilos.is_set():
+            return
+        if procesar_con_reintentos(registro):
+            consumidor.commit()
+            espera = ESPERA_EVENTO_PENDIENTE
+            continue
+        log(f"[KAFKA] Evento pendiente (offset {registro.offset}): no se confirma, se vuelve a leer en {espera}s")
+        consumidor.seek(TopicPartition(registro.topic, registro.partition), registro.offset)
+        parar_hilos.wait(espera)
+        espera = min(espera * 2, ESPERA_MAX_EVENTO_PENDIENTE)
+
+def procesar_con_reintentos(registro):
+    # True si el evento se procesó o se descartó por formato. Los errores de persistencia
+    # y los inesperados devuelven False para que el offset quede pendiente.
+    espera = ESPERA_REINTENTO_EVENTO
+    for intento in range(1, REINTENTOS_EVENTO + 1):
+        try:
+            procesar_evento(registro)
+            return True
+        except wm_security.MessageSecurityError as e:
+            log(f"[SECURITY] Evento Kafka rechazado ({type(e).__name__})")
+            auditar(
+                "SECURITY_REJECTION", "REJECTED",
+                detalle="Evento de estación inválido o no autenticado",
+                actor_type="CENTRAL", source_ip=None,
+                source_ip_status="unavailable",
+                source_ip_source="Kafka ConsumerRecord does not expose producer IP",
+                details={
+                    "topic": getattr(registro, "topic", None),
+                    "partition": getattr(registro, "partition", None),
+                    "offset": getattr(registro, "offset", None),
+                    "error_type": type(e).__name__,
+                    "result_code": "INVALID_STATION_EVENT",
+                },
+            )
+            return True
+        except sqlite3.Error as e:
+            log(f"[KAFKA] ERROR de BD con el evento del offset {registro.offset} (intento {intento}/{REINTENTOS_EVENTO}): {type(e).__name__}")
+            if intento < REINTENTOS_EVENTO:
+                parar_hilos.wait(espera)
+                espera *= 2
+            else:
+                auditar(
+                    "DATABASE_ERROR", "FAILED",
+                    detalle="Error persistente de base de datos procesando un evento Kafka",
+                    actor_type="CENTRAL", source_ip=None,
+                    source_ip_status="unavailable",
+                    source_ip_source="Kafka ConsumerRecord does not expose producer IP",
+                    details={
+                        "topic": getattr(registro, "topic", None),
+                        "partition": getattr(registro, "partition", None),
+                        "offset": getattr(registro, "offset", None),
+                        "error_type": type(e).__name__,
+                        "database_persisted": False,
+                    },
+                )
+        except Exception as e:
+            # Un error inesperado no es un descarte válido: se deja pendiente y se reintenta.
+            log(f"[KAFKA] ERROR inesperado en offset {registro.offset} ({type(e).__name__}); queda pendiente")
+            if intento == REINTENTOS_EVENTO:
+                auditar(
+                    "PROCESSING_ERROR", "FAILED",
+                    detalle="Error inesperado procesando un evento Kafka",
+                    actor_type="CENTRAL", source_ip=None,
+                    source_ip_status="unavailable",
+                    source_ip_source="Kafka ConsumerRecord does not expose producer IP",
+                    details={
+                        "topic": getattr(registro, "topic", None),
+                        "partition": getattr(registro, "partition", None),
+                        "offset": getattr(registro, "offset", None),
+                        "error_type": type(e).__name__,
+                    },
+                )
+            return False
+    return False
+
+def _datos_evento(tipo, partes):
+    # Convierte los campos del evento; ValueError si no son válidos
+    if tipo == "RIEGO_INICIO":
+        return (partes[2], int(partes[3]))
+    if tipo == "TELEMETRIA":
+        return (float(partes[2]), float(partes[3]))
+    if tipo == "RIEGO_FIN":
+        return (partes[2], float(partes[3]), int(partes[4]), partes[5])
+    return (partes[2], partes[3])       # RECHAZADO
+
+CAMPOS_EVENTO = {"RIEGO_INICIO": 4, "TELEMETRIA": 4, "RIEGO_FIN": 6, "RECHAZADO": 4}
 
 def procesar_evento(registro):
-    msg = registro.value.decode(FORMAT)
-    partes = msg.split('#')
+    # Kafka puede volver a entregar el mismo registro, incluso en paralelo durante
+    # rebalances. Serializar la comprobación, el efecto y el registro de replay
+    # evita que dos hilos apliquen simultáneamente el mismo evento.
+    with lock_eventos_criptograficos:
+        return _procesar_evento_criptografico(registro)
+
+
+def _procesar_evento_criptografico(registro):
+    # La estación solo se usa como selector de clave; el AAD y el contenido cifrado
+    # vuelven a vincular criptográficamente la identidad, topic y sesión.
+    if not isinstance(registro.value, bytes) or not isinstance(registro.key, bytes):
+        raise wm_security.MessageSecurityError("invalid Kafka envelope")
+    envelope = wm_security.peek_envelope(registro.value)
     try:
-        if partes[0] == "RIEGO_INICIO" and len(partes) == 4:
-            riego_iniciado(partes[1], partes[2], int(partes[3]))
-        elif partes[0] == "TELEMETRIA" and len(partes) == 4:
-            telemetria_recibida(partes[1], float(partes[2]), float(partes[3]))
-        elif partes[0] == "RIEGO_FIN" and len(partes) == 6:
-            riego_finalizado(partes[1], partes[2], float(partes[3]), int(partes[4]), partes[5])
-        elif partes[0] == "RECHAZADO" and len(partes) == 4:
-            id_estacion, id_operario, motivo = partes[1], partes[2], partes[3]
-            log(f"[RIEGO] '{id_estacion}' NO AUTORIZA el riego de {id_operario}: {motivo}")
-            notificar_operario(id_operario, f"DENEGADO#{id_operario}#{id_estacion}#la estación lo rechaza: {motivo}")
-        else:
-            log(f"[KAFKA] Evento no válido: {msg}")
+        station_key = registro.key.decode(FORMAT)
+    except UnicodeDecodeError:
+        raise wm_security.MessageSecurityError("invalid Kafka routing key") from None
+    id_estacion = envelope["station"]
+    if station_key != id_estacion:
+        raise wm_security.MessageSecurityError("Kafka key does not match envelope")
+
+    with lock_estaciones:
+        with transaccion() as c:
+            row = c.execute(
+                """SELECT SessionID FROM wm_station_crypto_sessions
+                   WHERE StationID = ?""",
+                (id_estacion,),
+            ).fetchone()
+            if (
+                row is None
+                or not estacion_tiene_clave(c, id_estacion)
+                or str(row[0]) != envelope["session"]
+            ):
+                raise wm_security.MessageSecurityError("station session is no longer valid")
+            clave = _obtener_clave_estacion(c, id_estacion)
+
+        msg, envelope = wm_security.open_message(
+            clave, registro.value, id_estacion, envelope["session"],
+            f"kafka:{TOPIC_EVENTOS}", "engine->central",
+        )
+        if _es_sobre_cifrado(msg):
+            raise wm_security.MessageSecurityError(
+                "nested encrypted Kafka payload")
+
+    session_id = envelope["session"]
+    channel = f"kafka:{TOPIC_EVENTOS}"
+    direction = "engine->central"
+    replay_info = (
+        id_estacion, session_id, channel, direction,
+        envelope["message_id"], envelope["sequence"],
+    )
+    if wm_security.message_seen(
+            DB_PATH, id_estacion, session_id, channel, direction,
+            envelope["message_id"], envelope["sequence"]):
+        return
+
+    partes = msg.split('#')
+    tipo = partes[0]
+    if tipo not in CAMPOS_EVENTO or len(partes) != CAMPOS_EVENTO[tipo]:
+        log(f"[KAFKA] Evento no válido: {_limpiar(tipo)}")
+        _auditar_evento_ws(
+            id_estacion, "INVALID_STATION_EVENT", "REJECTED",
+            "Evento de estación con formato no válido",
+            details={"result_code": "INVALID_EVENT_FORMAT"},
+            transport="Kafka",
+        )
+        wm_security.mark_message_seen(
+            DB_PATH, id_estacion, session_id, channel, direction,
+            envelope["message_id"], envelope["sequence"],
+        )
+        return
+    try:
+        datos = _datos_evento(tipo, partes)
     except ValueError:
-        log(f"[KAFKA] Evento con datos no válidos: {msg}")
+        log(f"[KAFKA] Evento con datos no válidos: {tipo}")
+        _auditar_evento_ws(
+            id_estacion, "INVALID_STATION_EVENT", "REJECTED",
+            "Evento de estación con parámetros no válidos",
+            details={"result_code": "INVALID_EVENT_PARAMETERS"},
+            transport="Kafka",
+        )
+        wm_security.mark_message_seen(
+            DB_PATH, id_estacion, session_id, channel, direction,
+            envelope["message_id"], envelope["sequence"],
+        )
+        return
+
+    if partes[1] != id_estacion:
+        raise wm_security.MessageSecurityError("inner station does not match envelope")
+    if tipo == "RIEGO_FIN":
+        # Se acepta aunque la estación esté dada de baja; riego_finalizado exige un riego
+        # previo de esa estación que cerrar o corregir
+        riego_finalizado(
+            id_estacion, *datos, crypto_session_id=session_id,
+            replay_info=replay_info)
+        return
+
+    # RIEGO_INICIO, TELEMETRIA y RECHAZADO: solo de estaciones registradas y activas en Registry
+    with transaccion() as c:
+        activa = _sesion_criptografica_vigente(c, id_estacion, session_id)
+    if not activa or not estacion_activa(id_estacion):
+        log(f"[AUTH] Evento {tipo} de '{_limpiar(id_estacion)}' rechazado: no está registrada y activa en Registry")
+        _auditar_evento_ws(
+            id_estacion, "UNAUTHORIZED_SESSION", "REJECTED",
+            "Evento de estación rechazado por sesión o estado no autorizado",
+            details={"result_code": "SESSION_NOT_AUTHORIZED"},
+            transport="Kafka",
+        )
+        wm_security.mark_message_seen(
+            DB_PATH, id_estacion, session_id, channel, direction,
+            envelope["message_id"], envelope["sequence"],
+        )
+        return
+    if tipo == "RIEGO_INICIO":
+        riego_iniciado(
+            id_estacion, *datos, crypto_session_id=session_id,
+            replay_info=replay_info)
+    elif tipo == "TELEMETRIA":
+        telemetria_recibida(
+            id_estacion, *datos, crypto_session_id=session_id,
+            replay_info=replay_info)
+    else:
+        with transaccion() as c:
+            if not _sesion_criptografica_vigente(c, id_estacion, session_id):
+                return
+            if not marcar_evento_criptografico(c, replay_info):
+                return
+        id_operario, motivo = datos
+        log(f"[RIEGO] '{id_estacion}' NO AUTORIZA el riego de {id_operario}: {motivo}")
+        _auditar_evento_ws(
+            id_estacion, "IRRIGATION_REJECTED", "REJECTED",
+            "La estación rechazó una solicitud de riego",
+            details={"operator_id": id_operario, "reason": motivo},
+            transport="Kafka",
+        )
+        notificar_operario(id_operario, f"DENEGADO#{id_operario}#{id_estacion}#la estación lo rechaza: {motivo}")
+        with lock_estaciones:
+            estacion = estaciones.get(id_estacion)
+            if estacion is not None:
+                estacion["riego_pendiente"] = False
+        _aplicar_bloqueo_alerta_climatica(id_estacion)
 
 def escuchar_peticiones(bootstrap):
     # Peticiones de los operarios:
@@ -612,32 +1656,189 @@ def escuchar_peticiones(bootstrap):
     fin_atrasadas = consumidor.end_offsets([TopicPartition(TOPIC_PETICIONES, p) for p in particiones])
 
     for registro in consumidor:
-        msg = registro.value.decode(FORMAT)
+        try:
+            attestation = _validar_atestacion_gateway(registro)
+        except fo_gateway.GatewayAttestationError as error:
+            auditar(
+                "FO_GATEWAY_ATTESTATION", "REJECTED",
+                detalle="Petición FO rechazada por metadatos de origen no válidos",
+                actor_type="UNKNOWN", source_ip=None,
+                source_ip_status="unavailable",
+                source_ip_source="gateway_attestation_rejected",
+                details={
+                    "topic": getattr(registro, "topic", None),
+                    "partition": getattr(registro, "partition", None),
+                    "offset": getattr(registro, "offset", None),
+                    "result_code": error.code,
+                },
+            )
+            consumidor.commit()
+            continue
+        except (RuntimeError, sqlite3.Error) as error:
+            auditar(
+                "FO_GATEWAY_ATTESTATION", "REJECTED",
+                detalle="Petición FO rechazada por fallo de validación de origen",
+                actor_type="UNKNOWN", source_ip=None,
+                source_ip_status="unavailable",
+                source_ip_source="gateway_attestation_unavailable",
+                details={
+                    "topic": getattr(registro, "topic", None),
+                    "partition": getattr(registro, "partition", None),
+                    "offset": getattr(registro, "offset", None),
+                    "error_type": type(error).__name__,
+                    "result_code": "ATTESTATION_VALIDATION_UNAVAILABLE",
+                },
+            )
+            consumidor.commit()
+            continue
+        try:
+            msg = registro.value.decode(FORMAT)
+        except (AttributeError, UnicodeDecodeError) as error:
+            auditar(
+                "INVALID_FO_MESSAGE", "REJECTED",
+                detalle="Mensaje de operario no válido",
+                actor_type="UNKNOWN",
+                source_ip=attestation["source_ip"],
+                source_ip_status=(
+                    "available" if attestation["source_ip_status"] == "verified"
+                    else "unavailable"
+                ),
+                source_ip_source=(
+                    "gateway_" + attestation["source_ip_source"]
+                    if attestation["source_ip_status"] == "verified"
+                    else "gateway_source_ip_unverified"
+                ),
+                details={
+                    "topic": getattr(registro, "topic", None),
+                    "partition": getattr(registro, "partition", None),
+                    "offset": getattr(registro, "offset", None),
+                    "error_type": type(error).__name__,
+                    "result_code": "INVALID_MESSAGE_ENCODING",
+                },
+            )
+            consumidor.commit()
+            continue
         partes = msg.split('#')
         atrasada = registro.offset < fin_atrasadas.get(TopicPartition(registro.topic, registro.partition), 0)
-        if partes[0] == "SOLICITUD" and len(partes) == 4 and partes[3].isdigit() and int(partes[3]) > 0:
+        try:
+            id_operario_atestado = fo_gateway.validate_request_message(msg)
+        except ValueError:
+            id_operario_atestado = None
+        if (
+            id_operario_atestado is not None
+            and registro.key == id_operario_atestado.encode(FORMAT)
+            and partes[0] == "SOLICITUD"
+            and len(partes) == 4
+        ):
+            _auditar_accion_fo(
+                partes[1], "IRRIGATION_REQUEST_RECEIVED",
+                "Operario FO solicitó un riego",
+                details={
+                    "station_id": partes[2],
+                    "limit_seconds": int(partes[3]),
+                    "request_kind": "IRRIGATION",
+                },
+                record=registro,
+                attestation=attestation,
+            )
             if atrasada:
                 log(f"[PETICIÓN] {partes[1]} pidió regar '{partes[2]}' con la central caída: se deniega")
+                _auditar_accion_fo(
+                    partes[1], "IRRIGATION_REQUEST_REJECTED",
+                    "Solicitud de riego antigua rechazada",
+                    details={
+                        "station_id": partes[2],
+                        "limit_seconds": int(partes[3]),
+                        "reason": "CENTRAL_UNAVAILABLE_AT_REQUEST",
+                        "request_kind": "IRRIGATION",
+                    },
+                    record=registro,
+                    attestation=attestation,
+                )
                 notificar_operario(partes[1], f"DENEGADO#{partes[1]}#{partes[2]}#la central estaba caída cuando se pidió, hay que volver a pedirlo")
             else:
-                atender_solicitud(partes[1], partes[2], int(partes[3]))
-        elif partes[0] == "LISTA" and len(partes) == 2:
+                atender_solicitud(
+                    partes[1], partes[2], int(partes[3]), registro,
+                    attestation=attestation,
+                )
+        elif (
+            id_operario_atestado is not None
+            and registro.key == id_operario_atestado.encode(FORMAT)
+            and partes[0] == "LISTA"
+            and len(partes) == 2
+        ):
+            _auditar_accion_fo(
+                partes[1], "STATION_LIST_REQUESTED",
+                "Operario FO solicitó la lista de estaciones",
+                details={"request_kind": "STATION_LIST"},
+                record=registro,
+                attestation=attestation,
+            )
             notificar_operario(partes[1], f"LISTA#{partes[1]}#{lista_estaciones()}")
         else:
-            log(f"[KAFKA] Petición no válida: {msg}")
+            log("[KAFKA] Petición FO no válida")
+            auditar(
+                "INVALID_FO_MESSAGE", "REJECTED",
+                detalle="Petición FO con formato no válido",
+                actor_type="UNKNOWN",
+                source_ip=attestation["source_ip"],
+                source_ip_status=(
+                    "available" if attestation["source_ip_status"] == "verified"
+                    else "unavailable"
+                ),
+                source_ip_source=(
+                    "gateway_" + attestation["source_ip_source"]
+                    if attestation["source_ip_status"] == "verified"
+                    else "gateway_source_ip_unverified"
+                ),
+                details={
+                    "topic": getattr(registro, "topic", None),
+                    "partition": getattr(registro, "partition", None),
+                    "offset": getattr(registro, "offset", None),
+                    "result_code": "INVALID_MESSAGE_FORMAT",
+                },
+            )
         consumidor.commit()
 
-def atender_solicitud(id_operario, id_estacion, limite):
+def atender_solicitud(id_operario, id_estacion, limite, record=None, attestation=None):
     # Cada paso se notifica al operario y se muestra en el panel (punto 4)
     log(f"[PETICIÓN] {id_operario} pide regar '{id_estacion}' durante {limite} s")
     notificar_operario(id_operario, f"RECIBIDA#{id_operario}#{id_estacion}")
     ok, motivo = autorizar_riego(id_estacion, id_operario)
     if ok:
+        ok = enviar_orden(id_estacion, f"REGAR#{id_estacion}#{id_operario}#{limite}")
+        if not ok:
+            motivo = "la estación dejó de estar registrada o no se pudo enviar la orden"
+    if ok:
         log(f"[RIEGO] Autorizado en '{id_estacion}' para {id_operario} ({limite} s)")
+        _auditar_accion_fo(
+            id_operario, "IRRIGATION_REQUEST_AUTHORIZED",
+            "Solicitud de riego autorizada",
+            details={
+                "station_id": id_estacion,
+                "limit_seconds": limite,
+                "request_kind": "IRRIGATION",
+                "order_delivered": True,
+            },
+            record=record,
+            attestation=attestation,
+        )
         notificar_operario(id_operario, f"AUTORIZADO#{id_operario}#{id_estacion}#{limite}")
-        enviar_orden(id_estacion, f"REGAR#{id_estacion}#{id_operario}#{limite}")
     else:
         log(f"[RIEGO] Denegado en '{id_estacion}' a {id_operario}: {motivo}")
+        _auditar_accion_fo(
+            id_operario, "IRRIGATION_REQUEST_DENIED",
+            "Solicitud de riego denegada",
+            details={
+                "station_id": id_estacion,
+                "limit_seconds": limite,
+                "reason": motivo,
+                "request_kind": "IRRIGATION",
+                "order_delivered": False,
+            },
+            record=record,
+            attestation=attestation,
+        )
         notificar_operario(id_operario, f"DENEGADO#{id_operario}#{id_estacion}#{motivo}")
 
 def lista_estaciones():
@@ -647,75 +1848,165 @@ def lista_estaciones():
 
 ########## ÓRDENES DE LA CENTRAL (punto 11) ##########
 
-def enviar_orden(id_estacion, orden):
-    # Orden para el WM_WS_E de esa estación. Formatos:
-    #   REGAR#id_ws#operario#limite_segundos
-    #   BLOQUEAR#id_ws
-    #   ACTIVAR#id_ws
-    log(f"[ORDEN -> {id_estacion}] {orden}")
-    publicar(TOPIC_ORDENES, id_estacion, orden)
-
 def autorizar_riego(id_estacion, id_operario):
     # Comprobaciones antes de autorizar un riego (punto 4 de la mecánica).
-    # Devuelve (True, "") o (False, motivo). La usarán también las peticiones de los FO.
-    if not operario_existe(id_operario):
-        return False, f"el operario '{id_operario}' no está dado de alta"
+    # La comprobación de Registry se serializa con la baja y nunca falla abierta.
+    try:
+        with lock_estaciones:
+            if id_estacion not in estaciones:
+                return False, f"la estación '{id_estacion}' no existe"
+            with transaccion() as c:
+                if not estacion_registrada_en(c, id_estacion):
+                    return False, "la estación no está registrada"
+                if c.execute("SELECT ID FROM operarios WHERE ID = ?", (id_operario,)).fetchone() is None:
+                    return False, f"el operario '{id_operario}' no está dado de alta"
 
-    with lock_estaciones:
-        if id_estacion not in estaciones:
-            return False, f"la estación '{id_estacion}' no existe"
-
-        estado = estaciones[id_estacion]["estado"]
-        if estado == "OFFLINE":
-            return False, "la estación está desconectada"
-        if estado == "LEAK":
-            return False, "la estación tiene una fuga"
-        if estado == "STOPPED" or estaciones[id_estacion]["bloqueada"]:
-            return False, "la estación está fuera de servicio"
-        if estado == "WATERING":
-            return False, "la estación ya está regando"
-
+                estacion = estaciones[id_estacion]
+                if estacion.get("clave_revocada", False):
+                    return False, "la clave de la estación está revocada; debe autenticarse de nuevo"
+                estado = estacion["estado"]
+                if estado == "OFFLINE":
+                    return False, "la estación está desconectada"
+                if estado == "LEAK":
+                    return False, "la estación tiene una fuga"
+                if _alerta_climatica_activa(c, id_estacion):
+                    return False, "la estación tiene una alerta climática activa"
+                if estado == "STOPPED" or estacion["bloqueada"]:
+                    return False, "la estación está fuera de servicio"
+                if estado == "WATERING":
+                    return False, "la estación ya está regando"
+    except sqlite3.Error as e:
+        log(f"[AUTH] No se pudo verificar el registro de '{_limpiar(id_estacion)}' ({type(e).__name__})")
+        return False, "no se pudo verificar el registro de la estación"
     return True, ""
 
 def orden_iniciar_riego(id_estacion, limite, id_operario=OPERARIO_CENTRAL):
     ok, motivo = autorizar_riego(id_estacion, id_operario)
     if ok:
+        ok = enviar_orden(id_estacion, f"REGAR#{id_estacion}#{id_operario}#{limite}")
+        if not ok:
+            motivo = "la estación dejó de estar registrada o no se pudo enviar la orden"
+    if ok:
         log(f"[RIEGO] Autorizado en '{id_estacion}' para {id_operario} ({limite} s)")
-        enviar_orden(id_estacion, f"REGAR#{id_estacion}#{id_operario}#{limite}")
     else:
         log(f"[RIEGO] Denegado en '{id_estacion}': {motivo}")
+    auditar(
+        "IRRIGATION_REQUEST", "AUTHORIZED" if ok else "DENIED",
+        id_estacion, detalle="Solicitud de riego iniciada desde Central",
+        actor_type="CENTRAL", source_ip=None,
+        source_ip_status="not_applicable",
+        source_ip_source="Central local action",
+        details={
+            "station_id": id_estacion,
+            "operator_id": id_operario,
+            "limit_seconds": limite,
+            "reason": motivo if not ok else None,
+            "order_delivered": bool(ok),
+        },
+    )
     return ok
 
 def orden_bloquear(id_estacion):
     # La WS termina cualquier riego y pasa a Out of Service (naranja)
-    with lock_estaciones:
-        estacion = estaciones[id_estacion]
-        if estacion["estado"] == "OFFLINE":
-            log(f"[BLOQUEO] '{id_estacion}' está desconectada, no se puede bloquear")
-            return False
-        estacion["bloqueada"] = True
-        # Con fuga sigue en rojo: la avería se muestra antes que el bloqueo
-        if estacion["estado"] in ("AVAILABLE", "WATERING"):
-            estacion["estado"] = "STOPPED"
-            modificar_estado(id_estacion, "STOPPED")
+    estado_anterior = None
+    try:
+        with lock_estaciones:
+            estacion = estaciones.get(id_estacion)
+            if estacion is None:
+                return False
+            estado_anterior = estacion["estado"]
+            with transaccion() as c:
+                if not estacion_registrada_en(c, id_estacion):
+                    log(f"[BLOQUEO] '{id_estacion}' no está registrada")
+                    return False
+                if estacion["estado"] == "OFFLINE":
+                    log(f"[BLOQUEO] '{id_estacion}' está desconectada, no se puede bloquear")
+                    return False
+                nuevo_estado = "STOPPED" if estacion["estado"] in ("AVAILABLE", "WATERING") else estacion["estado"]
+                if nuevo_estado != estacion["estado"]:
+                    c.execute("UPDATE estaciones SET Status = ? WHERE ID = ?", (nuevo_estado, id_estacion))
+            estacion["bloqueada"] = True
+            estacion["estado"] = nuevo_estado
+    except sqlite3.Error as e:
+        log(f"[BLOQUEO] No se pudo verificar el registro de '{_limpiar(id_estacion)}' ({type(e).__name__})")
+        auditar(
+            "DATABASE_ERROR", "FAILED", id_estacion,
+            detalle="No se pudo persistir el bloqueo de la estación",
+            actor_type="CENTRAL", source_ip=None,
+            source_ip_status="not_applicable",
+            source_ip_source="Central local action",
+            details={"error_type": type(e).__name__, "database_persisted": False},
+        )
+        return False
     log(f"[BLOQUEO] '{id_estacion}' bloqueada (Out of Service)")
-    enviar_orden(id_estacion, f"BLOQUEAR#{id_estacion}")
-    return True
+    entregada = enviar_orden(id_estacion, f"BLOQUEAR#{id_estacion}")
+    auditar(
+        "WS_BLOCKED", "BLOCKED",
+        id_estacion, detalle="Central bloqueó la estación",
+        actor_type="CENTRAL", source_ip=None,
+        source_ip_status="not_applicable",
+        source_ip_source="Central local action",
+        details={
+            "previous_state": estado_anterior,
+            "new_state": nuevo_estado,
+            "order_delivered": bool(entregada),
+        },
+    )
+    return entregada
 
 def orden_activar(id_estacion):
     # La WS vuelve a estar ACTIVADA (verde)
-    with lock_estaciones:
-        estacion = estaciones[id_estacion]
-        if estacion["estado"] == "OFFLINE":
-            log(f"[ACTIVAR] '{id_estacion}' está desconectada, no se puede activar")
-            return False
-        estacion["bloqueada"] = False
-        if estacion["estado"] == "STOPPED":
-            estacion["estado"] = "AVAILABLE"
-            modificar_estado(id_estacion, "AVAILABLE")
+    estado_anterior = None
+    try:
+        with lock_estaciones:
+            estacion = estaciones.get(id_estacion)
+            if estacion is None:
+                return False
+            estado_anterior = estacion["estado"]
+            if estacion.get("clave_revocada", False):
+                log(f"[ACTIVAR] '{id_estacion}' requiere una nueva autenticación tras la revocación")
+                return False
+            with transaccion() as c:
+                if not estacion_registrada_en(c, id_estacion):
+                    log(f"[ACTIVAR] '{id_estacion}' no está registrada")
+                    return False
+                if _alerta_climatica_activa(c, id_estacion):
+                    log(f"[ACTIVAR] '{id_estacion}' mantiene una alerta climática activa")
+                    return False
+                if estacion["estado"] == "OFFLINE":
+                    log(f"[ACTIVAR] '{id_estacion}' está desconectada, no se puede activar")
+                    return False
+                nuevo_estado = "AVAILABLE" if estacion["estado"] == "STOPPED" else estacion["estado"]
+                if nuevo_estado != estacion["estado"]:
+                    c.execute("UPDATE estaciones SET Status = ? WHERE ID = ?", (nuevo_estado, id_estacion))
+            estacion["bloqueada"] = False
+            estacion["estado"] = nuevo_estado
+    except sqlite3.Error as e:
+        log(f"[ACTIVAR] No se pudo verificar el registro de '{_limpiar(id_estacion)}' ({type(e).__name__})")
+        auditar(
+            "DATABASE_ERROR", "FAILED", id_estacion,
+            detalle="No se pudo persistir la activación de la estación",
+            actor_type="CENTRAL", source_ip=None,
+            source_ip_status="not_applicable",
+            source_ip_source="Central local action",
+            details={"error_type": type(e).__name__, "database_persisted": False},
+        )
+        return False
     log(f"[ACTIVAR] '{id_estacion}' activada")
-    enviar_orden(id_estacion, f"ACTIVAR#{id_estacion}")
-    return True
+    entregada = enviar_orden(id_estacion, f"ACTIVAR#{id_estacion}")
+    auditar(
+        "WS_ACTIVATED", "ACTIVATED",
+        id_estacion, detalle="Central activó la estación",
+        actor_type="CENTRAL", source_ip=None,
+        source_ip_status="not_applicable",
+        source_ip_source="Central local action",
+        details={
+            "previous_state": estado_anterior,
+            "new_state": "AVAILABLE" if estado_anterior == "STOPPED" else estado_anterior,
+            "order_delivered": bool(entregada),
+        },
+    )
+    return entregada
 
 def aplicar_orden(id_estacion, funcion, *args):
     # Ejecuta la orden sobre una estación o sobre todas las conectadas
@@ -749,6 +2040,7 @@ def dar_alta_estacion(id_estacion, ubicacion):
             "sector": None,
             "estado": "OFFLINE",
             "bloqueada": False,
+            "clave_revocada": False,
             "addr": None,
             "conn": None
         }
@@ -756,75 +2048,659 @@ def dar_alta_estacion(id_estacion, ubicacion):
     log(f"[ALTA] Estación '{id_estacion}' dada de alta en {ubicacion}")
     return True, ""
 
-def registrar_estacion(id_estacion, ubicacion, conn, addr, sector_idx=None):
-    # Autenticación del monitor. Devuelve (True, "") o (False, motivo). Se rechaza:
-    #   - un ID que no está dado de alta en la BD (WS no registrada)
-    #   - una ubicación distinta de la que tiene dada de alta
-    #   - un ID que ya tiene un monitor conectado
-    #   - una ubicación sin sectores libres
-    # Todo va dentro del lock para que dos monitores con el mismo ID que lleguen
-    # a la vez no puedan pasar los dos.
+class StationKeyError(Exception):
+    """Error seguro de configuración o integridad al recuperar una clave de WS."""
+
+
+def _material_claves_maestras():
+    encoded = os.environ.get("WM_KEY_ENCRYPTION_KEY", "")
+    try:
+        master = base64.b64decode(encoded.encode("ascii"), altchars=b"-_", validate=True)
+    except (UnicodeEncodeError, ValueError):
+        raise StationKeyError("WM_KEY_ENCRYPTION_KEY no es Base64 válido") from None
+    if len(master) != 32:
+        raise StationKeyError("WM_KEY_ENCRYPTION_KEY debe codificar exactamente 32 bytes")
+
+    salt = b"WaterManagement station key storage v1"
+    encryption_key = HKDF(
+        algorithm=SHA256(), length=32, salt=salt,
+        info=b"station-key-encryption").derive(master)
+    fingerprint_key = HKDF(
+        algorithm=SHA256(), length=32, salt=salt,
+        info=b"station-key-fingerprint").derive(master)
+    return encryption_key, fingerprint_key
+
+
+def _obtener_clave_estacion(conexion, id_estacion):
+    encryption_key, fingerprint_key = _material_claves_maestras()
+    aad = f"WM-STATION-KEY-V1#{id_estacion}".encode(FORMAT)
+    fila = conexion.execute(
+        "SELECT Nonce, Ciphertext, KeyFingerprint FROM station_keys WHERE StationID = ?",
+        (id_estacion,)).fetchone()
+
+    if fila is not None:
+        try:
+            nonce = bytes(fila[0])
+            cifrada = bytes(fila[1])
+            huella_guardada = bytes(fila[2])
+            clave = AESGCM(encryption_key).decrypt(nonce, cifrada, aad)
+        except (InvalidTag, TypeError, ValueError):
+            raise StationKeyError("no se pudo verificar la clave persistida") from None
+        huella = hmac.new(fingerprint_key, clave, hashlib.sha256).digest()
+        if len(clave) != 32 or not hmac.compare_digest(huella, huella_guardada):
+            raise StationKeyError("la clave persistida no es íntegra")
+        return clave
+
+    while True:
+        clave = secrets.token_bytes(32)
+        huella = hmac.new(fingerprint_key, clave, hashlib.sha256).digest()
+        repetida = conexion.execute(
+            "SELECT 1 FROM station_keys WHERE KeyFingerprint = ?", (huella,)).fetchone()
+        if repetida is None:
+            break
+
+    nonce = secrets.token_bytes(12)
+    cifrada = AESGCM(encryption_key).encrypt(nonce, clave, aad)
+    conexion.execute(
+        """INSERT INTO station_keys (StationID, Nonce, Ciphertext, KeyFingerprint)
+           VALUES (?, ?, ?, ?)""",
+        (id_estacion, nonce, cifrada, huella))
+    return clave
+
+
+def _obtener_sesion_criptografica(conexion, id_estacion, rotar=False):
+        fila = conexion.execute(
+            "SELECT SessionID FROM wm_station_crypto_sessions WHERE StationID = ?",
+            (id_estacion,),
+        ).fetchone()
+        if fila is None:
+            conexion.execute(
+                "INSERT INTO wm_station_crypto_sessions (StationID, SessionID) VALUES (?, 1)",
+                (id_estacion,),
+            )
+            return 1
+        session_id = fila[0] + (1 if rotar else 0)
+        if rotar:
+            conexion.execute(
+                "UPDATE wm_station_crypto_sessions SET SessionID = ? WHERE StationID = ?",
+                (session_id, id_estacion),
+            )
+        return session_id
+
+
+def _sesion_criptografica_vigente(conexion, id_estacion, session_id,
+                                      permitir_deregistrada=False):
+        fila = conexion.execute(
+            """SELECT e.RegistryStatus, s.SessionID
+               FROM estaciones e
+               JOIN wm_station_crypto_sessions s ON s.StationID = e.ID
+               WHERE e.ID = ?""",
+            (id_estacion,),
+        ).fetchone()
+        if fila is None or str(fila[1]) != str(session_id) or not estacion_tiene_clave(
+                conexion, id_estacion):
+            return False
+        estados_permitidos = ("REGISTERED", "DEREGISTERED") if permitir_deregistrada else ("REGISTERED",)
+        return fila[0] in estados_permitidos
+
+
+def _activar_socket_cifrado(conn, id_estacion, clave, session_id):
+        with secure_sockets_lock:
+            secure_sockets[conn] = {
+                "station": id_estacion,
+                "key": clave,
+                "session": str(session_id),
+                "channel": "tcp:central-monitor",
+                "send_direction": "central->monitor",
+                "receive_direction": "monitor->central",
+            }
+
+
+def _socket_cifrado(conn):
+        with secure_sockets_lock:
+            return secure_sockets.get(conn)
+
+
+def _desactivar_socket_cifrado(conn):
+        with secure_sockets_lock:
+            secure_sockets.pop(conn, None)
+
+
+def estaciones_con_clave():
+    conexion = sqlite3.connect(DB_PATH)
+    try:
+        filas = conexion.execute("""
+            SELECT e.ID
+            FROM estaciones e
+            JOIN station_keys k ON k.StationID = e.ID
+            WHERE e.RegistryStatus = 'REGISTERED'
+            ORDER BY e.ID
+        """).fetchall()
+        return [fila[0] for fila in filas]
+    finally:
+        conexion.close()
+
+
+def _cerrar_socket_revocado(conn):
+    if conn is None:
+        return
+    try:
+        conn.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        conn.close()
+    except OSError:
+        pass
+
+
+def revocar_clave_estacion(id_estacion):
+    id_estacion = id_estacion.strip() if isinstance(id_estacion, str) else ""
+    if not id_estacion:
+        auditar(
+            "KEY_REVOCATION", "FAILED", detalle="Identificador de estación no válido",
+            actor_type="CENTRAL", source_ip=None,
+            source_ip_status="not_applicable",
+            source_ip_source="Central local action",
+            details={"result_code": "INVALID_STATION_ID"},
+        )
+        return False, "Selecciona un identificador de estación válido."
+
+    socket_a_cerrar = None
+    error_bd = None
+    rechazo = None
+    fila = None
+    estacion_ip = None
     with lock_estaciones:
-        if id_estacion not in estaciones:
-            return False, "WS no registrada"
-        if estaciones[id_estacion]["ubicacion"] != ubicacion:
-            return False, f"la WS está dada de alta en {estaciones[id_estacion]['ubicacion']}, no en {ubicacion}"
-        if estaciones[id_estacion]["conn"] is not None:
-            return False, "la WS ya está conectada"
+        estacion = estaciones.get(id_estacion)
+        if estacion is not None:
+            estacion_ip = _ip_origen(estacion.get("addr"))
+        try:
+            with transaccion() as c:
+                fila = c.execute(
+                    """SELECT RegistryStatus, Location, Sector, Status
+                       FROM estaciones WHERE ID = ?""",
+                    (id_estacion,)).fetchone()
+                if fila is None:
+                    rechazo = "NOT_FOUND"
+                elif fila[0] != "REGISTERED":
+                    rechazo = "NOT_REGISTERED"
+                elif not estacion_tiene_clave(c, id_estacion):
+                    rechazo = "NO_ACTIVE_KEY"
+                else:
+                    borrada = c.execute(
+                        "DELETE FROM station_keys WHERE StationID = ?", (id_estacion,))
+                    if borrada.rowcount != 1:
+                        raise sqlite3.DatabaseError("No se pudo eliminar la clave")
+                    actualizada = c.execute(
+                        """UPDATE estaciones
+                           SET Status = 'STOPPED', Flow = NULL, Accum = NULL, Operator = NULL
+                           WHERE ID = ? AND RegistryStatus = 'REGISTERED'""",
+                        (id_estacion,))
+                    if actualizada.rowcount != 1:
+                        raise sqlite3.DatabaseError("No se pudo dejar la estación fuera de servicio")
 
-        sec = asignar_sector(id_estacion, ubicacion, sector_idx)
-        if sec is None:
-            return False, f"no quedan sectores libres en {ubicacion}"
+            if rechazo is None:
+                if estacion is None:
+                    estacion = {
+                        "id": id_estacion,
+                        "ubicacion": fila[1],
+                        "sector": _parsear_sector(fila[2]),
+                        "estado": "STOPPED",
+                        "bloqueada": False,
+                        "clave_revocada": True,
+                        "addr": None,
+                        "conn": None,
+                        "flow": None,
+                        "accum": None,
+                        "operator": None,
+                        "inicio": None,
+                    }
+                    estaciones[id_estacion] = estacion
+                else:
+                    socket_a_cerrar = estacion.get("conn")
+                    estaba_regando = estacion.get("estado") == "WATERING"
+                    estacion["estado"] = "STOPPED"
+                    estacion["bloqueada"] = False
+                    estacion["clave_revocada"] = True
+                    estacion["conn"] = None
+                    estacion["addr"] = None
+                    if estaba_regando:
+                        riego_interrumpido(estacion, "REVOCACION")
+                    else:
+                        estacion["flow"] = estacion["accum"] = None
+                        estacion["operator"] = estacion["inicio"] = None
+        except sqlite3.Error as error:
+            error_bd = error
+            if estacion is not None:
+                socket_a_cerrar = estacion.get("conn")
+                estaba_regando = estacion.get("estado") == "WATERING"
+                estacion["estado"] = "STOPPED"
+                estacion["bloqueada"] = False
+                estacion["clave_revocada"] = True
+                estacion["conn"] = None
+                estacion["addr"] = None
+                if estaba_regando:
+                    riego_interrumpido(estacion, "REVOCACION")
+                else:
+                    estacion["flow"] = estacion["accum"] = None
+                    estacion["operator"] = estacion["inicio"] = None
 
-        # Si la central la había bloqueado, sigue bloqueada al reconectarse
-        bloqueada = id_estacion in estaciones and estaciones[id_estacion]["bloqueada"]
-        estaciones[id_estacion] = {
-            "id": id_estacion,
-            "ubicacion": ubicacion,
-            "sector": sec,
-            "estado": "STOPPED" if bloqueada else "AVAILABLE",
-            "bloqueada": bloqueada,
-            "addr": addr,
-            "conn": conn
-        }
-        guardar_estacion_bd(estaciones, id_estacion)
-    return True, ""
+    _cerrar_socket_revocado(socket_a_cerrar)
+    if error_bd is not None:
+        log(f"[REVOCACION] No se pudo completar para '{_limpiar(id_estacion)}' ({type(error_bd).__name__}); sesión invalidada localmente")
+        auditar(
+            "KEY_REVOCATION", "ERROR", id_estacion,
+            detalle="Error de base de datos durante la revocación",
+            actor_type="CENTRAL", source_ip=None,
+            source_ip_status="not_applicable",
+            source_ip_source="Central local action",
+            details={"error_type": type(error_bd).__name__},
+        )
+        return False, "Error de base de datos. Se ha cerrado la sesión activa; inténtalo de nuevo."
+    if rechazo is not None:
+        mensaje, codigo = {
+            "NOT_FOUND": ("No existe una estación con ese identificador.", "NOT_FOUND"),
+            "NOT_REGISTERED": ("La estación no está registrada actualmente.", "NOT_REGISTERED"),
+            "NO_ACTIVE_KEY": ("La estación no tiene una clave simétrica que revocar.", "NO_ACTIVE_KEY"),
+        }[rechazo]
+        auditar(
+            "KEY_REVOCATION", "REJECTED", id_estacion,
+            detalle=mensaje, actor_type="CENTRAL", source_ip=None,
+            source_ip_status="not_applicable",
+            source_ip_source="Central local action",
+            details={"result_code": codigo},
+        )
+        return False, mensaje
 
-def cambiar_estado_monitor(id_estacion, nuevo_estado):
-    # Aplica un ESTADO enviado por el monitor. Devuelve el estado con que queda.
+    log(f"[REVOCACION] Clave de '{_limpiar(id_estacion)}' revocada; estación fuera de servicio")
+    auditar(
+        "KEY_REVOCATION", "SUCCEEDED", id_estacion,
+        detalle="Clave revocada y estación puesta fuera de servicio",
+        actor_type="CENTRAL", source_ip=None,
+        source_ip_status="not_applicable",
+        source_ip_source="Central local action",
+        details={
+            "previous_state": fila[3],
+            "new_state": "STOPPED",
+            "station_ip": estacion_ip,
+        },
+    )
+    return True, "Clave revocada y estación puesta fuera de servicio."
+
+
+CONSULTA_REGISTRO = "SELECT Location, Sector, RegistryStatus, CredentialHash FROM estaciones WHERE ID = ?"
+
+def _comprobar_identidad(fila, ubicacion, credencial):
+    # Devuelve (ok, código para la auditoría, motivo que ve el monitor).
+    # Al monitor nunca se le dice si la estación no existe, está de baja o falló la credencial.
+    if fila is None:
+        return False, "ESTACION_DESCONOCIDA", "autenticación no válida"
+    if fila[2] == "DEREGISTERED":
+        return False, "ESTACION_DE_BAJA", "autenticación no válida"
+    if fila[2] != "REGISTERED" or not isinstance(fila[3], str) or not fila[3]:
+        return False, "ESTACION_NO_REGISTRADA", "autenticación no válida"
+    credential_hash = hashlib.sha256(credencial.encode(FORMAT)).hexdigest()
+    if not hmac.compare_digest(credential_hash, fila[3]):
+        return False, "CREDENCIAL_INCORRECTA", "autenticación no válida"
+    if ubicacion != fila[0]:
+        return False, "UBICACION_INCORRECTA", "ubicación no válida"
+    return True, "", ""
+
+def registrar_estacion(
+        id_estacion, ubicacion, credencial, conn, addr, sector_idx=None, devolver_clave=False):
+    # La identidad se valida contra Registry antes de marcar la estación conectada.
+    # Cada intento, correcto o fallido, queda en la auditoría (sin credenciales).
     with lock_estaciones:
-        estacion = estaciones[id_estacion]
-        # Al resolverse una fuga, una estación bloqueada vuelve a Out of Service
-        if nuevo_estado == "AVAILABLE" and estacion["bloqueada"]:
-            nuevo_estado = "STOPPED"
-        estado_anterior = estacion["estado"]
-        estacion["estado"] = nuevo_estado
-        modificar_estado(id_estacion, nuevo_estado)
-        if estado_anterior == "WATERING" and nuevo_estado == "LEAK":
-            riego_interrumpido(estacion, "AVERIA")
+        estacion_previa = estaciones.get(id_estacion)
+        clave_restaurada = bool(
+            estacion_previa is not None
+            and estacion_previa.get("clave_revocada", False))
+    ok, motivo, codigo, clave = _registrar_estacion(
+        id_estacion, ubicacion, credencial, conn, addr, sector_idx)
+    # La auditoría se escribe fuera de la transacción y del lock de estaciones
+    auditar(
+        "WS_AUTHENTICATION",
+        "SUCCEEDED" if ok else "FAILED",
+        id_estacion,
+        addr,
+        "Autenticación de estación completada" if ok else "Autenticación rechazada",
+        actor_type="WS",
+        details={
+            "key_restored": bool(ok and clave_restaurada),
+            "result_code": "OK" if ok else codigo,
+        },
+    )
+    if devolver_clave:
+        return ok, motivo, clave
+    return ok, motivo
 
+def _registrar_estacion(id_estacion, ubicacion, credencial, conn, addr, sector_idx):
+    # Primera comprobación, sin bloquear nada: descarta rápido a quien no está registrado
+    conexion = sqlite3.connect(DB_PATH)
+    try:
+        fila = conexion.execute(CONSULTA_REGISTRO, (id_estacion,)).fetchone()
+    finally:
+        conexion.close()
+    ok, codigo, motivo = _comprobar_identidad(fila, ubicacion, credencial)
+    if not ok:
+        return False, motivo, codigo, None
+
+    # Comprobación definitiva: la validación, el alta de la sesión en memoria y el cambio de
+    # estado en la BD ocurren con la escritura de SQLite cogida (BEGIN IMMEDIATE). Una baja de
+    # Registry usa la misma escritura, así que o se confirma antes de esta comprobación (y se
+    # rechaza) o después de que la sesión ya exista (y la revalidación de handle_client la corta).
+    with lock_estaciones:
+        conexion = sqlite3.connect(DB_PATH)
+        cargada_ahora = False
+        anterior = None
+        try:
+            conexion.execute("BEGIN IMMEDIATE")
+            fila = conexion.execute(CONSULTA_REGISTRO, (id_estacion,)).fetchone()
+            ok, codigo, motivo = _comprobar_identidad(fila, ubicacion, credencial)
+            if not ok:
+                conexion.rollback()
+                return False, motivo, codigo, None
+
+            ubicacion_registrada, sector_raw = fila[0], fila[1]
+            estacion_previa = estaciones.get(id_estacion)
+            clave_existente = estacion_tiene_clave(conexion, id_estacion)
+            session_existente = conexion.execute(
+                "SELECT 1 FROM wm_station_crypto_sessions WHERE StationID = ?",
+                (id_estacion,),
+            ).fetchone() is not None
+            rotar_sesion = (
+                (estacion_previa is not None
+                 and estacion_previa.get("clave_revocada", False))
+                or (session_existente and not clave_existente)
+            )
+            if estacion_previa is not None and estacion_previa.get("clave_revocada", False):
+                conexion.execute("DELETE FROM station_keys WHERE StationID = ?", (id_estacion,))
+            session_id = _obtener_sesion_criptografica(
+                conexion, id_estacion, rotar=rotar_sesion)
+            clave = _obtener_clave_estacion(conexion, id_estacion)
+            cargada_ahora = id_estacion not in estaciones
+            if cargada_ahora:
+                estaciones[id_estacion] = {
+                    "id": id_estacion,
+                    "ubicacion": ubicacion_registrada,
+                    "sector": _parsear_sector(sector_raw),
+                    "estado": "OFFLINE",
+                    "bloqueada": False,
+                    "clave_revocada": False,
+                    "crypto_session_id": session_id,
+                    "addr": None,
+                    "conn": None,
+                }
+
+            estacion_actual = estaciones[id_estacion]
+            rechazo = None
+            sec = None
+            if estacion_actual["ubicacion"] != ubicacion_registrada:
+                rechazo = ("ubicación no válida", "UBICACION_INCORRECTA")
+            elif estacion_actual["conn"] is not None:
+                rechazo = ("la WS ya está conectada", "YA_CONECTADA")
+            else:
+                sec = asignar_sector(id_estacion, ubicacion, sector_idx)
+                if sec is None:
+                    rechazo = (f"no quedan sectores libres en {ubicacion}", "SIN_SECTORES")
+            if rechazo is not None:
+                if cargada_ahora:
+                    del estaciones[id_estacion]
+                conexion.rollback()
+                return False, rechazo[0], rechazo[1], None
+
+            # Si la central la había bloqueado, sigue bloqueada al reconectarse
+            bloqueada = estacion_actual["bloqueada"]
+            alerta_climatica = conexion.execute(
+                "SELECT 1 FROM wm_weather_alerts WHERE StationID = ?",
+                (id_estacion,),
+            ).fetchone() is not None
+            anterior = estacion_actual
+            estaciones[id_estacion] = {
+                "id": id_estacion,
+                "ubicacion": ubicacion,
+                "sector": sec,
+                "estado": "STOPPED" if bloqueada or alerta_climatica else "AVAILABLE",
+                "bloqueada": bloqueada,
+                "clave_revocada": False,
+                "crypto_session_id": session_id,
+                "addr": addr,
+                "conn": conn,
+                "riego_pendiente": False,
+            }
+            conexion.execute(
+                "UPDATE estaciones SET Status = ?, Location = ?, Sector = ? WHERE ID = ?",
+                (estaciones[id_estacion]["estado"], ubicacion, f"{sec[0]},{sec[1]}", id_estacion))
+            conexion.commit()
+            return True, "", "", clave
+        except BaseException:
+            # Si algo falla antes de confirmar, la memoria vuelve a como estaba
+            if cargada_ahora:
+                estaciones.pop(id_estacion, None)
+            elif anterior is not None:
+                estaciones[id_estacion] = anterior
+            conexion.rollback()
+            raise
+        finally:
+            conexion.close()
+
+def cambiar_estado_monitor(id_estacion, nuevo_estado, conn):
+    # La identidad del socket y Registry se comprueban dentro de la misma sección
+    # serializada que persiste el cambio de estado.
+    rechazo = None
+    error_bd = None
+    estado_anterior = None
+    addr = None
+    aplicar_bloqueo_climatico = False
+    requested_state = nuevo_estado
+    with lock_estaciones:
+        estacion = estaciones.get(id_estacion)
+        if estacion is None or estacion.get("conn") is not conn:
+            rechazo = "SESION_NO_PROPIETARIA"
+        elif estacion.get("clave_revocada", False):
+            rechazo = "CLAVE_REVOCADA"
+        else:
+            addr = estacion.get("addr")
+            try:
+                with transaccion() as c:
+                    if not estacion_registrada_en(c, id_estacion):
+                        rechazo = "ESTACION_DE_BAJA"
+                    elif not estacion_tiene_clave(c, id_estacion):
+                        rechazo = "CLAVE_REVOCADA"
+                    else:
+                        if nuevo_estado == "AVAILABLE" and estacion["bloqueada"]:
+                            nuevo_estado = "STOPPED"
+                        if (
+                            nuevo_estado == "AVAILABLE"
+                            and _alerta_climatica_activa(c, id_estacion)
+                            and not estacion.get("riego_pendiente", False)
+                            and c.execute(
+                                "SELECT 1 FROM riegos WHERE Estacion = ? AND Fin IS NULL",
+                                (id_estacion,),
+                            ).fetchone() is None
+                        ):
+                            nuevo_estado = "STOPPED"
+                            if not estacion["bloqueada"]:
+                                c.execute(
+                                    "UPDATE wm_weather_alerts SET BlockApplied = 1 WHERE StationID = ?",
+                                    (id_estacion,),
+                                )
+                                aplicar_bloqueo_climatico = True
+                        estado_anterior = estacion["estado"]
+                        c.execute(
+                            "UPDATE estaciones SET Status = ? WHERE ID = ?",
+                            (nuevo_estado, id_estacion))
+                if rechazo is None:
+                    estacion["estado"] = nuevo_estado
+                    if estado_anterior == "WATERING" and nuevo_estado == "LEAK":
+                        riego_interrumpido(estacion, "AVERIA")
+            except sqlite3.Error as e:
+                error_bd = e
+
+    if rechazo is not None:
+        log(f"[AUTH] ESTADO de '{_limpiar(id_estacion)}' rechazado ({rechazo})")
+        auditar(
+            "SECURITY_REJECTION", "REJECTED", id_estacion, addr,
+            "Cambio de estado rechazado",
+            actor_type="WS",
+            details={"result_code": rechazo, "new_state": requested_state},
+        )
+        return None
+    if error_bd is not None:
+        log(f"[AUTH] No se pudo aplicar ESTADO de '{_limpiar(id_estacion)}' ({type(error_bd).__name__})")
+        auditar(
+            "DATABASE_ERROR", "FAILED", id_estacion, addr,
+            "No se pudo persistir el cambio de estado de la estación",
+            actor_type="WS",
+            details={
+                "error_type": type(error_bd).__name__,
+                "new_state": requested_state,
+                "database_persisted": False,
+            },
+        )
+        return None
+
+    event_type = "WS_INCIDENT" if nuevo_estado == "LEAK" else "WS_STATE_CHANGED"
+    _auditar_evento_ws(
+        id_estacion, event_type, "CHANGED",
+        "La estación notificó un cambio de estado" if event_type == "WS_STATE_CHANGED"
+        else "La estación notificó una incidencia de fuga",
+        addr=addr,
+        details={"previous_state": estado_anterior, "new_state": nuevo_estado},
+    )
     if estado_anterior == "WATERING" and nuevo_estado == "LEAK":
         log(f"[AVERÍA] Fuga o engine caído en '{id_estacion}' durante un riego: se espera su RIEGO_FIN")
     # Fuga resuelta en una estación bloqueada: el engine puede haberse reiniciado
-    # (se pierde el bloqueo que tenía en memoria), así que se le repite la orden
+    # (se pierde el bloqueo que tenía en memoria), así que se repite la orden después del commit.
     if estado_anterior == "LEAK" and nuevo_estado == "STOPPED":
+        enviar_orden(id_estacion, f"BLOQUEAR#{id_estacion}")
+    elif aplicar_bloqueo_climatico:
         enviar_orden(id_estacion, f"BLOQUEAR#{id_estacion}")
     return nuevo_estado
 
-def desconectar_estacion(id_estacion):
+def desconectar_estacion(id_estacion, conn):
+    # Solo desconecta la sesión de ESTA conexión. Es idempotente y una conexión antigua
+    # (o una que ya se limpió) nunca puede desconectar a la sesión nueva de la estación.
+    # Devuelve True si ha desconectado algo.
     with lock_estaciones:
-        estacion = estaciones[id_estacion]
+        estacion = estaciones.get(id_estacion)
+        if conn is None or estacion is None or estacion.get("conn") is not conn:
+            return False
         estado_anterior = estacion["estado"]
+        addr = estacion.get("addr")
         estacion["estado"] = "OFFLINE"
         estacion["conn"] = None
         estacion["addr"] = None
-        modificar_estado(id_estacion, "OFFLINE")
         # Si estaba regando ya no se puede monitorizar: el engine, al perder el
         # monitor, corta el riego y manda su RIEGO_FIN; si no llega, lo cierra la central
         if estado_anterior == "WATERING":
             riego_interrumpido(estacion, "DESCONEXION")
         else:
-            estacion["flow"] = estacion["accum"] = estacion["operator"] = None
+            estacion["flow"] = estacion["accum"] = estacion["operator"] = estacion["inicio"] = None
+        database_persisted = True
+        error_bd = None
+        try:
+            modificar_estado(id_estacion, "OFFLINE")
+        except sqlite3.Error as e:
+            database_persisted = False
+            error_bd = e
+            log(f"[BD] ERROR: no se pudo guardar OFFLINE de '{id_estacion}' ({type(e).__name__})")
+    _auditar_evento_ws(
+        id_estacion,
+        "DATABASE_ERROR" if error_bd else "WS_DISCONNECTED",
+        "FAILED" if error_bd else "DISCONNECTED",
+        "No se pudo persistir la desconexión de la estación" if error_bd
+        else "La estación se desconectó",
+        addr=addr,
+        details={
+            "previous_state": estado_anterior,
+            "new_state": "OFFLINE",
+            "database_persisted": database_persisted,
+            "error_type": type(error_bd).__name__ if error_bd else None,
+        },
+    )
+    return True
+
+def sesion_vigente(id_estacion, conn):
+    # La baja de Registry, la revocación y esta validación se serializan con BEGIN IMMEDIATE.
+    # Las mutaciones vuelven a verificar propiedad y clave en su transacción.
+    error_bd = None
+    registrada = False
+    tiene_clave = False
+    clave_revocada = False
+    with lock_estaciones:
+        estacion = estaciones.get(id_estacion)
+        propia = estacion is not None and estacion.get("conn") is conn
+        addr = estacion.get("addr") if estacion is not None else None
+        clave_revocada = estacion.get("clave_revocada", False) if estacion is not None else True
+        if not propia:
+            return False
+        try:
+            with transaccion() as c:
+                registrada = estacion_registrada_en(c, id_estacion)
+                tiene_clave = estacion_tiene_clave(c, id_estacion)
+        except sqlite3.Error as e:
+            error_bd = e
+
+    if error_bd is not None:
+        # No se mantiene una sesión autenticada si no se puede volver a verificar Registry.
+        log(f"[AUTH] No se pudo revalidar a '{_limpiar(id_estacion)}' ({type(error_bd).__name__}); se cierra la sesión")
+        auditar("SESION_REVOCADA", "ERROR", id_estacion, addr, "ERROR_BD")
+        return False
+    if not registrada or not tiene_clave or clave_revocada:
+        motivo = "CLAVE_REVOCADA" if not tiene_clave or clave_revocada else "ESTACION_DE_BAJA"
+        log(f"[AUTH] Sesión de '{_limpiar(id_estacion)}' invalidada ({motivo})")
+        auditar("SESION_REVOCADA", "BLOQUEADA", id_estacion, addr, motivo)
+        return False
+    return True
+
+def mostrar_bd_seguro():
+    try:
+        mostrar_bd()
+    except sqlite3.Error:
+        print("[BD] No se pudo mostrar el estado de las estaciones")
+
+
+def enviar_ack_registro(conn, id_estacion, clave):
+    # La revisión y el envío se serializan con la revocación. La transacción termina
+    # antes de la escritura de red; el lock evita que la clave se revoque antes del ACK.
+    with lock_estaciones:
+        estacion = estaciones.get(id_estacion)
+        if (
+            estacion is None
+            or estacion.get("conn") is not conn
+            or estacion.get("clave_revocada", False)
+        ):
+            return False
+        try:
+            with transaccion() as c:
+                if (
+                    not estacion_registrada_en(c, id_estacion)
+                    or not estacion_tiene_clave(c, id_estacion)
+                ):
+                    return False
+        except sqlite3.Error:
+            return False
+
+        session_id = estacion.get("crypto_session_id")
+        if session_id is None:
+            with transaccion() as c:
+                fila = c.execute(
+                    "SELECT SessionID FROM wm_station_crypto_sessions WHERE StationID = ?",
+                    (id_estacion,),
+                ).fetchone()
+            if fila is None:
+                return False
+            session_id = fila[0]
+        clave_codificada = base64.urlsafe_b64encode(clave).decode("ascii")
+        send_msg(
+            conn,
+            f"ACK#REGISTER_OK#{id_estacion}#{clave_codificada}#{session_id}",
+        )
+        _activar_socket_cifrado(conn, id_estacion, clave, session_id)
+        return True
+
 
 def calcular_lrc(datos):
     # XOR byte a byte del mensaje
@@ -879,7 +2755,21 @@ def recibir_trama(sock):
 
 
 def send_msg(sock, msg):
-    # Envía la trama y espera su ACK. Con NACK (o respuesta rara) se reenvía.
+    # Los mensajes iniciales de autenticación viajan dentro de TLS. Tras el ACK
+    # cada trama de aplicación lleva un sobre AEAD además del framing existente.
+    secure = _socket_cifrado(sock)
+    if secure is not None:
+        if _es_sobre_cifrado(msg):
+            raise wm_security.MessageSecurityError(
+                "refusing to encrypt an already-encrypted TCP message")
+        sequence = wm_security.next_sequence(
+            DB_PATH, secure["station"], secure["session"],
+            secure["channel"], secure["send_direction"],
+        )
+        msg = wm_security.seal_message(
+            secure["key"], secure["station"], secure["session"],
+            secure["channel"], secure["send_direction"], sequence, msg,
+        ).decode("ascii")
     trama = empaquetar(msg)
     for _ in range(MAX_REINTENTOS):
         sock.sendall(trama)
@@ -903,6 +2793,21 @@ def receive_msg(sock):
             try:
                 msg = datos.decode(FORMAT)
                 sock.sendall(ACK)
+                secure = _socket_cifrado(sock)
+                if secure is not None:
+                    msg, envelope = wm_security.open_message(
+                        secure["key"], datos, secure["station"], secure["session"],
+                        secure["channel"], secure["receive_direction"],
+                    )
+                    if _es_sobre_cifrado(msg):
+                        raise wm_security.MessageSecurityError(
+                            "nested encrypted TCP payload")
+                    if not wm_security.mark_message_seen(
+                            DB_PATH, secure["station"], secure["session"],
+                            secure["channel"], secure["receive_direction"],
+                            envelope["message_id"], envelope["sequence"]):
+                        raise wm_security.MessageSecurityError(
+                            "replayed encrypted message")
                 return msg
             except UnicodeDecodeError:
                 pass
@@ -933,30 +2838,68 @@ def atender_mensaje(conn, addr, msg, id_estacion_actual):
     partes = msg.split('#')
     comando = partes[0]
 
-    if comando == "REGISTER" and len(partes) >= 3 and id_estacion_actual is None:
-        id_estacion = partes[1]
-        ubicacion = partes[2]
-        sector_idx = int(partes[3]) if len(partes) > 3 and partes[3].isdigit() else None
+    if id_estacion_actual is None:
+        if (
+            comando != "REGISTER"
+            or len(partes) not in (4, 5)
+            or not all(partes[1:4])
+            or (len(partes) == 5 and not partes[4].isdigit())
+        ):
+            print("[AUTH] Solicitud de autenticación no válida; conexión rechazada")
+            auditar("AUTENTICACION", "FALLIDA", None, addr, "SOLICITUD_NO_VALIDA")
+            send_msg(conn, "NACK#AUTH_KO")
+            return None, False
 
-        ok, motivo = registrar_estacion(id_estacion, ubicacion, conn, addr, sector_idx)
+        id_estacion, ubicacion, credencial = partes[1:4]
+        sector_idx = int(partes[4]) if len(partes) == 5 else None
+        try:
+            ok, _, clave = registrar_estacion(
+                id_estacion, ubicacion, credencial, conn, addr, sector_idx,
+                devolver_clave=True
+            )
+        except (sqlite3.Error, StationKeyError) as e:
+            print("[AUTH] No se pudo completar la autenticación; conexión rechazada")
+            detalle = "ERROR_BD" if isinstance(e, sqlite3.Error) else "ERROR_CLAVE"
+            auditar("AUTENTICACION", "FALLIDA", id_estacion, addr, detalle)
+            send_msg(conn, "NACK#AUTH_KO")
+            return None, False
+
         if ok:
-            log(f"[REGISTRO OK] Estación '{id_estacion}' ({ubicacion}) registrada desde {addr}")
-            send_msg(conn, f"ACK#REGISTER_OK#{id_estacion}")
-            mostrar_bd()
-            # Si sigue bloqueada, el engine (quizá reiniciado) tiene que saberlo
-            if estaciones[id_estacion]["bloqueada"]:
-                enviar_orden(id_estacion, f"BLOQUEAR#{id_estacion}")
+            log(f"[AUTH] Estación '{id_estacion}' autenticada desde {addr}")
+            # La sesión ya está registrada pero handle_client todavía no conoce el ID: si algo
+            # falla a partir de aquí (por ejemplo no se puede entregar el ACK) se limpia aquí
+            try:
+                if not enviar_ack_registro(conn, id_estacion, clave):
+                    desconectar_estacion(id_estacion, conn)
+                    send_msg(conn, "NACK#AUTH_KO")
+                    return None, False
+                mostrar_bd_seguro()
+                # El engine reiniciado debe recuperar bloqueos manuales y climáticos.
+                with lock_estaciones:
+                    estacion_actual = estaciones[id_estacion]
+                    bloqueada = estacion_actual["bloqueada"]
+                    with transaccion() as c:
+                        alerta_activa = _alerta_climatica_activa(c, id_estacion)
+                        riego_abierto = c.execute(
+                            "SELECT 1 FROM riegos WHERE Estacion = ? AND Fin IS NULL",
+                            (id_estacion,),
+                        ).fetchone() is not None
+                        if alerta_activa and not bloqueada and not riego_abierto:
+                            c.execute(
+                                "UPDATE wm_weather_alerts SET BlockApplied = 1 WHERE StationID = ?",
+                                (id_estacion,),
+                            )
+                if bloqueada or (alerta_activa and not riego_abierto):
+                    enviar_orden(id_estacion, f"BLOQUEAR#{id_estacion}")
+            except BaseException:
+                if desconectar_estacion(id_estacion, conn):
+                    auditar("SESION_ABORTADA", "ERROR", id_estacion, addr, "ACK_NO_ENTREGADO")
+                raise
             return id_estacion, True
 
-        log(f"[REGISTRO KO] '{id_estacion}' desde {addr} rechazada: {motivo}")
-        send_msg(conn, f"NACK#REGISTER_KO#{id_estacion}#{motivo}")
+        print("[AUTH] Estación rechazada")
+        send_msg(conn, "NACK#AUTH_KO")
         return None, False
-
-    # Autenticación: hasta registrarse solo se acepta REGISTER
-    if id_estacion_actual is None:
-        print(f"[CENTRAL] {addr} envía '{msg}' sin estar registrado")
-        send_msg(conn, "NACK#NO_REGISTRADO#Primero hay que enviar REGISTER#id#ubicacion")
-        return None, True
 
     if comando == "PING":
         # Latido del monitor: solo sirve para saber que la conexión sigue viva
@@ -968,25 +2911,66 @@ def atender_mensaje(conn, addr, msg, id_estacion_actual):
 
         # Un monitor solo puede cambiar el estado de su propia estación
         if id_estacion == id_estacion_actual and nuevo_estado in ESTADOS_WS:
-            estado_final = cambiar_estado_monitor(id_estacion, nuevo_estado)
+            estado_final = cambiar_estado_monitor(id_estacion, nuevo_estado, conn)
+            if estado_final is None:
+                send_msg(conn, f"NACK#ESTADO_KO#{id_estacion}")
+                return id_estacion_actual, False
             log(f"[ESTADO] Estación '{id_estacion}' -> {estado_final}")
             send_msg(conn, f"ACK#ESTADO_OK#{id_estacion}#{estado_final}")
-            mostrar_bd()
+            mostrar_bd_seguro()
         else:
-            print(f"[ESTADO] Mensaje de estado no válido: {msg}")
+            print("[ESTADO] Mensaje de estado no válido")
+            auditar(
+                "SECURITY_REJECTION", "REJECTED", id_estacion_actual, addr,
+                "Mensaje de cambio de estado no válido",
+                actor_type="WS" if id_estacion_actual else "UNKNOWN",
+                details={"result_code": "INVALID_STATE_MESSAGE"},
+            )
             send_msg(conn, f"NACK#ESTADO_KO#{id_estacion}")
 
     elif comando == "REGISTER":
         send_msg(conn, f"NACK#REGISTER_KO#{id_estacion_actual}#Esta conexión ya está registrada")
 
     else:
-        print(f"[CENTRAL] Recibido de [{id_estacion_actual}]: {msg}")
+        print(f"[CENTRAL] Mensaje recibido de [{id_estacion_actual}]")
         send_msg(conn, f"ACK#OK#Recibido: {msg}")
 
     return id_estacion_actual, True
 
+def cerrar_conexion(conn, id_estacion):
+    # Limpieza de una conexión, pase lo que pase: la estación se desconecta SOLO si la sesión
+    # sigue siendo la de esta conexión y el socket se cierra aunque la limpieza falle.
+    try:
+        if id_estacion is not None and desconectar_estacion(id_estacion, conn):
+            log(f"[DESCONEXION] Estación '{id_estacion}' marcada como OFFLINE")
+            mostrar_bd_seguro()
+    except Exception as e:
+        log(f"[CONEXION] ERROR al limpiar la sesión de '{id_estacion}' ({type(e).__name__})")
+    finally:
+        _desactivar_socket_cifrado(conn)
+        despedirse(conn)
+
 def handle_client(conn, addr):
     print(f"[NUEVA CONEXION] {addr} connected.")
+
+    raw_conn = conn
+    try:
+        conn.settimeout(5)
+        conn = wm_security.tls_server_context(
+            "WM_CENTRAL_TLS_CERTFILE", "WM_CENTRAL_TLS_KEYFILE"
+        ).wrap_socket(conn, server_side=True)
+    except (OSError, RuntimeError, ssl.SSLError) as error:
+        try:
+            raw_conn.close()
+        except OSError:
+            pass
+        log(f"[TLS] Handshake de Central rechazado ({type(error).__name__})")
+        auditar(
+            "SECURITY_ERROR", "TLS_HANDSHAKE_REJECTED", detalle="Handshake TLS rechazado",
+            actor_type="UNKNOWN", addr=addr,
+            details={"error_type": type(error).__name__},
+        )
+        return
 
     # Con el timeout, una estación que deja de enviar PING (red caída, PC apagado
     # sin cerrar el socket...) se detecta y pasa a OFFLINE
@@ -998,6 +2982,7 @@ def handle_client(conn, addr):
     try:
         if not aceptar_saludo(conn):
             print(f"[HANDSHAKE] {addr} no ha empezado con ENQ, se cierra la conexión")
+            auditar("AUTENTICACION", "FALLIDA", None, addr, "HANDSHAKE_NO_VALIDO")
             connected = False
 
         while connected:
@@ -1012,16 +2997,41 @@ def handle_client(conn, addr):
             elif msg == FIN:
                 connected = False
                 print(f"[FIN] La estación '{id_estacion_actual}' ha enviado FIN")
+            elif id_estacion_actual is not None and not sesion_vigente(id_estacion_actual, conn):
+                # Puerta de entrada; las operaciones que mutan estado revalidan también
+                # dentro de su transacción para cerrar la carrera con Registry.
+                connected = False
             else:
                 id_estacion_actual, connected = atender_mensaje(conn, addr, msg, id_estacion_actual)
     except OSError as e:  # conexión cortada, reseteada o demasiadas tramas corruptas
         print(f"[CONEXION] Error con {id_estacion_actual or addr}: {e}")
+        auditar(
+            "COMMUNICATION_ERROR", "FAILED", id_estacion_actual, addr,
+            "Error de comunicación con la estación",
+            actor_type="WS" if id_estacion_actual else "UNKNOWN",
+            details={"error_type": type(e).__name__},
+        )
+    except sqlite3.Error as e:
+        print("[BD] Error al procesar una conexión de estación")
+        auditar(
+            "DATABASE_ERROR", "FAILED", id_estacion_actual, addr,
+            "Error de base de datos al procesar la conexión de estación",
+            actor_type="WS" if id_estacion_actual else "UNKNOWN",
+            details={
+                "error_type": type(e).__name__,
+                "database_persisted": False,
+            },
+        )
+    except Exception as e:  # cualquier otro fallo: la sesión se limpia igual en el finally
+        log(f"[CONEXION] ERROR inesperado con {id_estacion_actual or addr} ({type(e).__name__})")
+        auditar(
+            "PROCESSING_ERROR", "FAILED", id_estacion_actual, addr,
+            "Error inesperado procesando mensajes de la estación",
+            actor_type="WS" if id_estacion_actual else "UNKNOWN",
+            details={"error_type": type(e).__name__},
+        )
     finally:
-        if id_estacion_actual is not None:
-            desconectar_estacion(id_estacion_actual)
-            log(f"[DESCONEXION] Estación '{id_estacion_actual}' marcada como OFFLINE")
-            mostrar_bd()
-        despedirse(conn)
+        cerrar_conexion(conn, id_estacion_actual)
 
 
 def start(server, ip, port):
@@ -1122,7 +3132,8 @@ def configurar_estilos(ventana):
     botones = {
         "Regar.TButton": ("#2e7d32", "#256b29", "#ffffff"),
         "Bloquear.TButton": ("#ef6c00", "#d45f00", "#ffffff"),
-        "Activar.TButton": ("#1e88e5", "#1873c4", "#ffffff")
+        "Activar.TButton": ("#1e88e5", "#1873c4", "#ffffff"),
+        "Revocar.TButton": ("#c62828", "#ad2020", "#ffffff"),
     }
     for nombre, (fondo, hover, texto) in botones.items():
         estilo.configure(nombre, font=(FUENTE, 10, "bold"), background=fondo, foreground=texto,
@@ -1288,6 +3299,50 @@ def Pantalla_Monitor():
 
     btn_alta = ttk.Button(f_ctrl, text="DAR DE ALTA", style="Activar.TButton", command=cmd_alta)
     btn_alta.grid(row=1, column=5, columnspan=2, sticky="w", padx=5, pady=(10, 0))
+
+    tk.Label(f_ctrl, text="Revocar clave:", font=(FUENTE, 9, "bold"),
+             bg=C_TARJETA).grid(row=2, column=0, sticky="w", padx=(0, 5), pady=(10, 0))
+    combo_revocar = ttk.Combobox(f_ctrl, values=[], state="readonly", width=18)
+    combo_revocar.grid(row=2, column=1, columnspan=3, sticky="w", padx=(0, 15), pady=(10, 0))
+
+    def actualizar_estaciones_revocables(event=None):
+        try:
+            ids_revocables = estaciones_con_clave()
+        except sqlite3.Error as error:
+            log(f"[REVOCACION] No se pudo cargar la lista ({type(error).__name__})")
+            ids_revocables = []
+        combo_revocar["values"] = ids_revocables
+        if combo_revocar.get() not in ids_revocables:
+            combo_revocar.set(ids_revocables[0] if ids_revocables else "")
+
+    def cmd_revocar_clave():
+        id_estacion = combo_revocar.get()
+        if not id_estacion:
+            messagebox.showwarning(
+                "Revocación de clave",
+                "No hay estaciones registradas con una clave para revocar.",
+                parent=ventana,
+            )
+            return
+        if not messagebox.askyesno(
+                "Confirmar revocación",
+                f"¿Revocar la clave de {id_estacion} y dejar la estación fuera de servicio?",
+                parent=ventana):
+            return
+        ok, mensaje = revocar_clave_estacion(id_estacion)
+        if ok:
+            messagebox.showinfo("Revocación realizada", mensaje, parent=ventana)
+        else:
+            messagebox.showerror("Revocación no realizada", mensaje, parent=ventana)
+        actualizar_estaciones_revocables()
+
+    combo_revocar.bind("<FocusIn>", actualizar_estaciones_revocables)
+    combo_revocar.bind("<Button-1>", actualizar_estaciones_revocables)
+    btn_revocar = ttk.Button(
+        f_ctrl, text="REVOCAR CLAVE", style="Revocar.TButton",
+        command=cmd_revocar_clave)
+    btn_revocar.grid(row=2, column=4, columnspan=3, sticky="w", padx=5, pady=(10, 0))
+    actualizar_estaciones_revocables()
 
     borde_log, tarjeta_log = crear_tarjeta(frame_izq, "Registro de eventos")
     borde_log.grid(row=2, column=0, sticky="nsew")
@@ -1563,10 +3618,66 @@ class PanelWeb(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(cuerpo)
 
+    def responder_json(self, codigo, datos):
+        cuerpo = json.dumps(datos, ensure_ascii=False).encode(FORMAT)
+        self.responder(codigo, "application/json; charset=utf-8", cuerpo)
+
+    def error_json(self, codigo, code, message):
+        self.responder_json(codigo, {"ok": False, "error": {"code": code, "message": message}})
+
+    def autorizar_servicio(self):
+        token_configurado = os.environ.get("WM_API_SERVICE_TOKEN")
+        if not token_configurado:
+            self.error_json(503, "service_auth_unconfigured", "La API de escritura no está configurada")
+            return False
+        autorizacion = self.headers.get("Authorization", "")
+        esquema, separador, token = autorizacion.partition(" ")
+        if (
+            not separador
+            or esquema.lower() != "bearer"
+            or not token
+            or not hmac.compare_digest(token, token_configurado)
+        ):
+            self.error_json(401, "unauthorized", "Se requiere un token de servicio válido")
+            return False
+        return True
+
+    def leer_json(self):
+        try:
+            longitud = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise ValueError("Content-Length no válido")
+        if longitud <= 0 or longitud > 16384:
+            raise ValueError("el cuerpo JSON está vacío o supera el tamaño permitido")
+        try:
+            datos = json.loads(self.rfile.read(longitud).decode(FORMAT))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ValueError("el cuerpo debe ser JSON válido")
+        if not isinstance(datos, dict):
+            raise ValueError("el cuerpo JSON debe ser un objeto")
+        return datos
+
+    def obtener_alerta_path(self):
+        prefijo = "/api/v1/estaciones/"
+        sufijo = "/alerta-climatica"
+        path = self.path.split("?", 1)[0]
+        if not path.startswith(prefijo) or not path.endswith(sufijo):
+            return None
+        id_estacion = path[len(prefijo):-len(sufijo)]
+        if (
+            not id_estacion
+            or "/" in id_estacion
+            or len(id_estacion) > 64
+            or any(not (c.isascii() and (c.isalnum() or c in "_-")) for c in id_estacion)
+        ):
+            return ""
+        return id_estacion
+
     def do_GET(self):
-        if self.path == "/":
+        path = self.path.split("?", 1)[0]
+        if path == "/":
             self.responder(200, "text/html; charset=utf-8", PAGINA_WEB.encode(FORMAT))
-        elif self.path == "/api/estado":
+        elif path == "/api/estado":
             with lock_estaciones:
                 lista = [{
                     "id": e["id"], "ubicacion": e["ubicacion"], "sector": e.get("sector"),
@@ -1575,31 +3686,110 @@ class PanelWeb(BaseHTTPRequestHandler):
                 } for e in sorted(estaciones.values(), key=lambda e: e["id"])]
             datos = {"puerto": PORT, "kafka": productor is not None, "estaciones": lista,
                      "ubicaciones": list(ZONAS_SECTORES), "log": list(historial_log)}
-            self.responder(200, "application/json", json.dumps(datos).encode(FORMAT))
-        elif self.path == "/mapa" and buscar_mapa():
+            self.responder_json(200, datos)
+        elif path == "/api/v1/operarios":
+            try:
+                with closing(sqlite3.connect(DB_PATH)) as c:
+                    filas = c.execute(
+                        "SELECT ID, Nombre FROM operarios ORDER BY ID"
+                    ).fetchall()
+                self.responder_json(200, {
+                    "items": [
+                        {"id": fila[0], "nombre": fila[1], "estado": "UNKNOWN", "conectado": None}
+                        for fila in filas
+                    ]
+                })
+            except sqlite3.Error:
+                self.error_json(500, "database_error", "No se pudieron consultar los operarios")
+        elif path == "/api/v1/estaciones":
+            try:
+                with closing(sqlite3.connect(DB_PATH)) as c:
+                    filas = c.execute(
+                        "SELECT ID, Location, Sector, Status, RegistryStatus FROM estaciones ORDER BY ID"
+                    ).fetchall()
+                    alertas = {
+                        fila[0]: {
+                            "descripcion": fila[1],
+                            "severidad": fila[2],
+                            "fecha": fila[3],
+                        }
+                        for fila in c.execute(
+                            "SELECT StationID, Description, Severity, AlertAt FROM wm_weather_alerts"
+                        ).fetchall()
+                    }
+                with lock_estaciones:
+                    estados_memoria = {
+                        id_estacion: {
+                            "estado": estacion["estado"],
+                            "sector": estacion.get("sector"),
+                            "flow": estacion.get("flow"),
+                            "accum": estacion.get("accum"),
+                            "operator": estacion.get("operator"),
+                        }
+                        for id_estacion, estacion in estaciones.items()
+                    }
+                elementos = []
+                for fila in filas:
+                    estado = estados_memoria.get(fila[0], {})
+                    elementos.append({
+                        "id": fila[0],
+                        "ubicacion": fila[1],
+                        "sector": estado.get("sector", fila[2]),
+                        "estado": estado.get("estado", fila[3]),
+                        "registry_status": fila[4],
+                        "flow": estado.get("flow"),
+                        "accum": estado.get("accum"),
+                        "operator": estado.get("operator"),
+                        "alerta_climatica": (
+                            {"activa": True, **alertas[fila[0]]}
+                            if fila[0] in alertas else {"activa": False}
+                        ),
+                    })
+                self.responder_json(200, {"items": elementos})
+            except sqlite3.Error:
+                self.error_json(500, "database_error", "No se pudieron consultar las estaciones")
+        elif path == "/api/v1/riegos/activos":
+            try:
+                with closing(sqlite3.connect(DB_PATH)) as c:
+                    filas = c.execute("""
+                        SELECT ID, Estacion, Operario, Inicio, Limite
+                        FROM riegos WHERE Fin IS NULL ORDER BY ID
+                    """).fetchall()
+                self.responder_json(200, {
+                    "items": [
+                        {
+                            "id": fila[0], "estacion": fila[1], "operario": fila[2],
+                            "inicio": fila[3], "limite": fila[4],
+                        }
+                        for fila in filas
+                    ]
+                })
+            except sqlite3.Error:
+                self.error_json(500, "database_error", "No se pudieron consultar los riegos activos")
+        elif path == "/mapa" and buscar_mapa():
             ruta = buscar_mapa()
             with open(ruta, "rb") as f:
                 tipo = "image/png" if ruta.endswith(".png") else "image/jpeg"
                 self.responder(200, tipo, f.read())
         else:
-            self.responder(404, "text/plain", b"No encontrado")
+            self.error_json(404, "not_found", "Recurso no encontrado")
 
     def do_POST(self):
-        if self.path == "/api/alta":
+        if self.path.split("?", 1)[0] == "/api/alta":
             try:
-                datos = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                datos = self.leer_json()
                 ok, motivo = dar_alta_estacion(str(datos["estacion"]), str(datos["ubicacion"]))
             except (ValueError, KeyError, TypeError) as e:
                 ok, motivo = False, f"petición no válida: {e}"
             if not ok:
                 log(f"[ALTA] ERROR: {motivo}")
-            self.responder(200 if ok else 400, "application/json", json.dumps({"ok": ok, "error": motivo}).encode(FORMAT))
+            self.responder_json(200 if ok else 400, {"ok": ok, "error": motivo})
             return
-        if self.path != "/api/orden":
-            self.responder(404, "text/plain", b"No encontrado")
+        if self.path.split("?", 1)[0] != "/api/orden":
+            self.error_json(404, "not_found", "Recurso no encontrado")
             return
         try:
-            datos = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            datos = self.leer_json()
             accion, destino = datos["accion"], datos["estacion"]
             with lock_estaciones:
                 existe = destino == TODAS or destino in estaciones
@@ -1616,9 +3806,121 @@ class PanelWeb(BaseHTTPRequestHandler):
                 aplicar_orden(destino, orden_activar)
             else:
                 raise ValueError(f"acción desconocida {accion}")
-            self.responder(200, "application/json", b'{"ok": true}')
+            self.responder_json(200, {"ok": True})
         except (ValueError, KeyError, TypeError) as e:
-            self.responder(400, "application/json", json.dumps({"ok": False, "error": str(e)}).encode(FORMAT))
+            self.responder_json(400, {"ok": False, "error": str(e)})
+
+    def do_PUT(self):
+        id_estacion = self.obtener_alerta_path()
+        if id_estacion is None:
+            self.error_json(404, "not_found", "Recurso no encontrado")
+            return
+        if not id_estacion:
+            self.error_json(400, "invalid_station_id", "El identificador de estación no es válido")
+            return
+        if not self.autorizar_servicio():
+            return
+        try:
+            datos = self.leer_json()
+            descripcion = datos.get("descripcion")
+            severidad = datos.get("severidad", "WARNING")
+            if (
+                not isinstance(descripcion, str)
+                or not descripcion.strip()
+                or len(descripcion.strip()) > 500
+                or not isinstance(severidad, str)
+                or not severidad.strip()
+                or len(severidad.strip()) > 32
+            ):
+                raise ValueError("descripcion y severidad deben ser textos válidos")
+            descripcion = descripcion.strip()
+            severidad = severidad.strip().upper()
+            orden_entregada = None
+            with lock_estaciones:
+                estacion = estaciones.get(id_estacion)
+                with transaccion() as c:
+                    if not estacion_registrada_en(c, id_estacion):
+                        self.error_json(404, "station_not_found", "La estación no existe o no está registrada")
+                        return
+                    c.execute("""
+                        INSERT INTO wm_weather_alerts (StationID, AlertAt, Description, Severity)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(StationID) DO UPDATE SET
+                            AlertAt = excluded.AlertAt,
+                            Description = excluded.Description,
+                            Severity = excluded.Severity
+                    """, (id_estacion, ahora(), descripcion, severidad))
+                    bloqueo_pendiente = (
+                        estacion is not None
+                        and estacion["estado"] == "AVAILABLE"
+                        and not estacion["bloqueada"]
+                        and not estacion.get("riego_pendiente", False)
+                        and c.execute(
+                            "SELECT 1 FROM riegos WHERE Estacion = ? AND Fin IS NULL",
+                            (id_estacion,),
+                        ).fetchone() is None
+                    )
+                    if bloqueo_pendiente:
+                        c.execute(
+                            "UPDATE estaciones SET Status = 'STOPPED' WHERE ID = ?",
+                            (id_estacion,),
+                        )
+                        c.execute(
+                            "UPDATE wm_weather_alerts SET BlockApplied = 1 WHERE StationID = ?",
+                            (id_estacion,),
+                        )
+                        estacion["estado"] = "STOPPED"
+                    alerta = c.execute(
+                        "SELECT BlockApplied FROM wm_weather_alerts WHERE StationID = ?",
+                        (id_estacion,),
+                    ).fetchone()
+                    bloqueo_aplicado = bool(alerta[0])
+            if bloqueo_pendiente:
+                orden_entregada = enviar_orden(id_estacion, f"BLOQUEAR#{id_estacion}")
+            self.responder_json(200, {
+                "ok": True,
+                "estacion": id_estacion,
+                "alerta_climatica": "activa",
+                "bloqueo_aplicado": bloqueo_aplicado,
+                "orden_entregada": orden_entregada,
+            })
+        except ValueError as e:
+            self.error_json(400, "invalid_request", str(e))
+        except sqlite3.Error:
+            self.error_json(500, "database_error", "No se pudo guardar la alerta climática")
+
+    def do_DELETE(self):
+        id_estacion = self.obtener_alerta_path()
+        if id_estacion is None:
+            self.error_json(404, "not_found", "Recurso no encontrado")
+            return
+        if not id_estacion:
+            self.error_json(400, "invalid_station_id", "El identificador de estación no es válido")
+            return
+        if not self.autorizar_servicio():
+            return
+        try:
+            with closing(sqlite3.connect(DB_PATH)) as c:
+                existe = c.execute(
+                    "SELECT 1 FROM estaciones WHERE ID = ?",
+                    (id_estacion,),
+                ).fetchone() is not None
+            if not existe:
+                self.error_json(404, "station_not_found", "La estación no existe")
+                return
+            alerta_encontrada, reactivada, orden_entregada = _cancelar_alerta_climatica(id_estacion)
+            self.responder_json(200, {
+                "ok": True,
+                "estacion": id_estacion,
+                "alerta_climatica": "cancelada" if alerta_encontrada else "inexistente",
+                "estacion_reactivada": reactivada,
+                "orden_entregada": orden_entregada,
+            })
+        except sqlite3.Error:
+            self.error_json(500, "database_error", "No se pudo cancelar la alerta climática")
+
+    def do_PATCH(self):
+        self.error_json(405, "method_not_allowed", "Método no permitido")
 
     def log_message(self, *args):
         pass    # sin una línea por cada petición (la página refresca cada segundo)
@@ -1636,6 +3938,14 @@ if __name__ == "__main__":
     PORT = int(sys.argv[1])
     bootstrap = f"{sys.argv[2]}:{sys.argv[3]}"
     PUERTO_WEB = int(os.environ.get("PORT", 8080))
+
+    try:
+        wm_security.tls_server_context(
+            "WM_CENTRAL_TLS_CERTFILE", "WM_CENTRAL_TLS_KEYFILE"
+        )
+    except (OSError, RuntimeError, ssl.SSLError) as error:
+        print(f"[TLS] Configuración de servidor incompleta ({type(error).__name__})")
+        sys.exit(1)
 
     # Panel de escritorio solo si hay Tkinter y pantalla (WM_GUI=0 lo desactiva)
     if tk is not None and os.environ.get("WM_GUI", "1") != "0":

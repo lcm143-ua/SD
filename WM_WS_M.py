@@ -1,7 +1,16 @@
 import socket
+import ssl
 import sys
+import os
+import ipaddress
+import base64
+import json
 import threading
 import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+import WM_Security as wm_security
 
 FORMAT = 'utf-8'
 FIN = "FIN"
@@ -19,7 +28,7 @@ ENQ = b'\x05'
 ACK = b'\x06'
 NACK = b'\x15'
 MAX_REINTENTOS = 3
-MAX_TRAMA = 1024        # bytes de DATA como máximo; más largo se considera basura
+MAX_TRAMA = 16 * 1024   # sobres AEAD tienen más overhead que los mensajes originales
 
 # Protocolo Monitor <-> Engine
 HEALTH = "HEALTH"       # el monitor lo envía cada segundo
@@ -34,6 +43,11 @@ TIMEOUT_ENGINE = 3      # segundos sin respuesta (o sin conexión) del engine = 
 INTERVALO_LATIDO = 2    # cada cuánto se envía PING a la central si no hay nada que contar
 TIMEOUT_CENTRAL = 5     # segundos esperando una respuesta de la central
 REINTENTO_CENTRAL = 3   # segundos entre intentos de reconexión
+TIMEOUT_REGISTRY = 5    # segundos esperando el alta HTTP en WM_Registry
+
+
+class RegistryClientError(RuntimeError):
+    pass
 
 # Estados que el monitor comunica a la central (mismos nombres que en WM_Central)
 AVAILABLE = "AVAILABLE"
@@ -44,12 +58,43 @@ LEAK = "LEAK"
 # receive sin mezclarse.
 central = None
 lock_central = threading.Lock()
+clave_sesion = None
+sesion_criptografica = None
+generacion_clave = 0
+solicitar_reautenticacion = threading.Event()
+sesion_central_disponible = threading.Event()
+lock_engine = threading.Lock()
+conn_engine_activa = None
+secure_sockets = {}
+secure_sockets_lock = threading.Lock()
 
 # estado_ws lo escribe el hilo del engine; el hilo de la central lo comunica.
 # Así el bucle de HEALTH nunca se queda bloqueado esperando a la central.
 estado_ws = AVAILABLE
 cambio_estado = threading.Event()
 saliendo = threading.Event()
+
+
+def _cerrar_engine_activo():
+    with lock_engine:
+        conn = conn_engine_activa
+    if conn is not None:
+        try:
+            conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def pedir_reautenticacion():
+    if saliendo.is_set():
+        return False
+    solicitar_reautenticacion.set()
+    cambio_estado.set()
+    return True
 
 
 ########## PROTOCOLO <STX><DATA><ETX><LRC> ##########
@@ -106,8 +151,43 @@ def recibir_trama(sock):
     return bytes(datos), lrc[0] == calcular_lrc(datos)
 
 
+def _socket_cifrado(sock):
+    with secure_sockets_lock:
+        return secure_sockets.get(sock)
+
+
+def _activar_socket_cifrado(sock, key, station_id, session_id, channel,
+                            send_direction, receive_direction, state_db):
+    with secure_sockets_lock:
+        secure_sockets[sock] = {
+            "key": key,
+            "station": station_id,
+            "session": str(session_id),
+            "channel": channel,
+            "send_direction": send_direction,
+            "receive_direction": receive_direction,
+            "state_db": state_db,
+        }
+
+
+def _desactivar_socket_cifrado(sock):
+    with secure_sockets_lock:
+        secure_sockets.pop(sock, None)
+
+
 def send(sock, msg):
-    # Envía la trama y espera su ACK. Con NACK (o respuesta rara) se reenvía.
+    # Las fases iniciales del protocolo solo se envían antes de activar la sesión;
+    # después el framing contiene exclusivamente el sobre AEAD.
+    secure = _socket_cifrado(sock)
+    if secure is not None:
+        sequence = wm_security.next_sequence(
+            secure["state_db"], secure["station"], secure["session"],
+            secure["channel"], secure["send_direction"],
+        )
+        msg = wm_security.seal_message(
+            secure["key"], secure["station"], secure["session"],
+            secure["channel"], secure["send_direction"], sequence, msg,
+        ).decode("ascii")
     trama = empaquetar(msg)
     for _ in range(MAX_REINTENTOS):
         sock.sendall(trama)
@@ -131,6 +211,18 @@ def receive(sock):
             try:
                 msg = datos.decode(FORMAT)
                 sock.sendall(ACK)
+                secure = _socket_cifrado(sock)
+                if secure is not None:
+                    msg, envelope = wm_security.open_message(
+                        secure["key"], datos, secure["station"], secure["session"],
+                        secure["channel"], secure["receive_direction"],
+                    )
+                    if not wm_security.mark_message_seen(
+                            secure["state_db"], secure["station"], secure["session"],
+                            secure["channel"], secure["receive_direction"],
+                            envelope["message_id"], envelope["sequence"]):
+                        raise wm_security.MessageSecurityError(
+                            "replayed encrypted message")
                 return msg
             except UnicodeDecodeError:
                 pass
@@ -164,29 +256,52 @@ def despedirse(sock):
 
 ########## CONEXIÓN CON LA CENTRAL ##########
 
-def registrarse(addr, id_ws, ubicacion):
-    # Conecta, hace el handshake y envía REGISTER.
-    # Devuelve (socket, respuesta) si la central acepta o (None, respuesta) si rechaza.
+def registrarse(addr, id_ws, ubicacion, credencial):
+    global sesion_criptografica
+    # Devuelve (socket, respuesta saneada, clave) tras validar el ACK de autenticación.
     # Si la central no está accesible lanza OSError.
     sock = socket.create_connection(addr, timeout=TIMEOUT_CENTRAL)
     try:
+        context = wm_security.tls_client_context("WM_CENTRAL_TLS_CA")
+        server_name = os.environ.get("WM_CENTRAL_TLS_SERVER_NAME", addr[0])
+        sock = context.wrap_socket(sock, server_hostname=server_name)
         saludar(sock)
-        send(sock, f"REGISTER#{id_ws}#{ubicacion}")
+        send(sock, f"REGISTER#{id_ws}#{ubicacion}#{credencial}")
         respuesta = receive(sock)
     except OSError:
         sock.close()
         raise
 
-    if respuesta is None or not respuesta.startswith("ACK#REGISTER_OK"):
+    if respuesta == "NACK#AUTH_KO":
         despedirse(sock)
-        return None, respuesta
-    return sock, respuesta
+        return None, respuesta, None
+
+    partes = respuesta.split("#") if respuesta is not None else []
+    try:
+        if partes[:3] != ["ACK", "REGISTER_OK", id_ws] or len(partes) != 5:
+            raise ValueError
+        clave = base64.b64decode(partes[3].encode("ascii"), altchars=b"-_", validate=True)
+        session_id = partes[4]
+        if len(clave) != 32 or not session_id.isdigit():
+            raise ValueError
+    except (UnicodeEncodeError, ValueError):
+        despedirse(sock)
+        return None, "NACK#AUTH_KO", None
+
+    _activar_socket_cifrado(
+        sock, clave, id_ws, session_id, "tcp:central-monitor",
+        "monitor->central", "central->monitor",
+        wm_security.station_state_db_path(id_ws),
+    )
+    sesion_criptografica = session_id
+    return sock, f"ACK#REGISTER_OK#{id_ws}", clave
 
 
 def hablar_central(msg):
     # Envía un mensaje a la central y devuelve su respuesta (None si no hay conexión).
     # Si la conexión falla se da por perdida y el hilo de la central la recupera.
-    global central
+    global central, clave_sesion, sesion_criptografica, generacion_clave
+    desconectada = False
     with lock_central:
         if central is None:
             return None
@@ -196,17 +311,25 @@ def hablar_central(msg):
         except OSError:  # incluye socket.timeout y conexión reseteada
             respuesta = None
         if respuesta is None:
+            _desactivar_socket_cifrado(central)
             central.close()
             central = None
-        return respuesta
+            clave_sesion = None
+            sesion_criptografica = None
+            generacion_clave += 1
+            sesion_central_disponible.clear()
+            desconectada = True
+    if desconectada:
+        _cerrar_engine_activo()
+    return respuesta
 
 
-def mantener_central(addr, id_ws, ubicacion):
+def mantener_central(addr, id_ws, ubicacion, credencial):
     # Hilo que se ocupa de la conexión con la central:
     #   - comunica los cambios de estado (solo transiciones)
     #   - si no hay nada que contar envía un PING para que la central sepa que seguimos vivos
     #   - si la conexión se pierde, se reconecta y vuelve a registrarse
-    global central
+    global central, clave_sesion, sesion_criptografica, generacion_clave
     estado_notificado = AVAILABLE   # la central nos deja en AVAILABLE al registrarnos
     caida_avisada = False
 
@@ -215,14 +338,36 @@ def mantener_central(addr, id_ws, ubicacion):
         if saliendo.is_set():
             break
 
+        if solicitar_reautenticacion.is_set():
+            solicitar_reautenticacion.clear()
+            if not credencial:
+                print("[AUTH] No hay credencial de Registry; configúrala antes de reautenticar")
+                continue
+            cambio_estado.clear()
+            with lock_central:
+                anterior = central
+                central = None
+                clave_sesion = None
+                sesion_criptografica = None
+                generacion_clave += 1
+                sesion_central_disponible.clear()
+            if anterior is not None:
+                _desactivar_socket_cifrado(anterior)
+            _cerrar_engine_activo()
+            if anterior is not None:
+                despedirse(anterior)
+            print("[AUTH] Reautenticación solicitada; se invalidó la sesión y la clave en memoria")
+            caida_avisada = False
+            continue
+
         if central is None:
             if not caida_avisada:
                 print(f"\n[CENTRAL] Conexión perdida, reintentando cada {REINTENTO_CENTRAL}s")
                 caida_avisada = True
             try:
-                sock, respuesta = registrarse(addr, id_ws, ubicacion)
+                sock, respuesta, clave = registrarse(addr, id_ws, ubicacion, credencial)
             except OSError:
-                sock, respuesta = None, None
+                sock, respuesta, clave = None, None, None
             if sock is None:
                 if respuesta is not None:
                     print(f"[CENTRAL] Registro rechazado: {respuesta}")
@@ -230,6 +375,9 @@ def mantener_central(addr, id_ws, ubicacion):
             else:
                 with lock_central:
                     central = sock
+                    clave_sesion = clave
+                    generacion_clave += 1
+                    sesion_central_disponible.set()
                 print(f"\n[CENTRAL] Reconectado. [RESPUESTA CENTRAL]: {respuesta}")
                 estado_notificado = AVAILABLE
                 caida_avisada = False
@@ -259,25 +407,80 @@ def cambiar_estado(id_ws, nuevo_estado):
 ########## CONEXIÓN CON EL ENGINE ##########
 
 def vigilar_engine(conn_engine, id_ws): # vigila la salud del engine (KO o silencio = fuga)
-    conn_engine.settimeout(TIMEOUT_ENGINE)
+    global conn_engine_activa
+    try:
+        conn_engine.settimeout(TIMEOUT_ENGINE)
+        conn_engine = wm_security.tls_server_context(
+            "WM_WS_TLS_CERTFILE", "WM_WS_TLS_KEYFILE",
+            client_ca_env="WM_WS_TLS_CLIENT_CA",
+        ).wrap_socket(conn_engine, server_side=True)
+    except (OSError, RuntimeError, ssl.SSLError) as error:
+        try:
+            conn_engine.close()
+        except OSError:
+            pass
+        print(f"\n[ENGINE] TLS local rechazado ({type(error).__name__})")
+        return
     conectado = True
     central_avisada = None      # último estado de la central que se le ha dicho a este engine
+    with lock_engine:
+        conn_engine_activa = conn_engine
 
     # Lo primero: handshake y decirle al engine qué ID tiene (ya validado por la central)
     try:
-        if aceptar_saludo(conn_engine):
-            send(conn_engine, f"ID#{id_ws}")
+        with lock_central:
+            clave = clave_sesion
+            central_session = sesion_criptografica
+            generacion_sesion = generacion_clave
+        if clave is None or len(clave) != 32 or central_session is None:
+            print("\n[ENGINE] No hay una clave válida para entregar al engine")
+            conectado = False
+        elif aceptar_saludo(conn_engine):
+            with lock_central:
+                sesion_actual = (
+                    clave_sesion is not None
+                    and generacion_clave == generacion_sesion
+                    and sesion_criptografica == central_session
+                )
+            if sesion_actual:
+                engine_generation = wm_security.next_sequence(
+                    wm_security.station_state_db_path(id_ws),
+                    id_ws, central_session, "tcp:engine-session", "monitor",
+                )
+                engine_session = f"{central_session}.{engine_generation}"
+                clave_codificada = base64.urlsafe_b64encode(clave).decode("ascii")
+                send(
+                    conn_engine,
+                    f"ID#{id_ws}#{clave_codificada}#{central_session}#{engine_session}",
+                )
+                _activar_socket_cifrado(
+                    conn_engine, clave, id_ws, engine_session, "tcp:monitor-engine",
+                    "monitor->engine", "engine->monitor",
+                    wm_security.station_state_db_path(id_ws),
+                )
+            else:
+                conectado = False
         else:
             print("\n[ENGINE] La conexión no empezó con ENQ, se descarta")
             conectado = False
-    except OSError:
+    except (OSError, RuntimeError):
         conectado = False
 
     while conectado:
+        with lock_central:
+            sesion_actual = (
+                clave_sesion is not None
+                and generacion_clave == generacion_sesion
+                and sesion_criptografica == central_session
+            )
+            central_disponible = central is not None
+        if not sesion_actual:
+            conectado = False
+            break
         try:
             # Si ha cambiado la conexión con la central (o es un engine recién
             # conectado) se le avisa antes del HEALTH
-            central_ok = OK if central is not None else KO
+            central_ok = OK if central_disponible else KO
             if central_ok != central_avisada:
                 send(conn_engine, f"{CENTRAL}#{central_ok}")
                 central_avisada = central_ok
@@ -289,6 +492,15 @@ def vigilar_engine(conn_engine, id_ws): # vigila la salud del engine (KO o silen
         if respuesta == OK:
             cambiar_estado(id_ws, AVAILABLE)
         elif respuesta is None:
+            with lock_central:
+                sesion_actual = (
+                    clave_sesion is not None
+                    and generacion_clave == generacion_sesion
+                    and sesion_criptografica == central_session
+                )
+            if not sesion_actual:
+                conectado = False
+                break
             print("\n[ENGINE] El engine no responde o se ha desconectado")
             cambiar_estado(id_ws, LEAK)
             conectado = False
@@ -299,7 +511,11 @@ def vigilar_engine(conn_engine, id_ws): # vigila la salud del engine (KO o silen
         if conectado:
             time.sleep(INTERVALO_HEALTH)
 
+    _desactivar_socket_cifrado(conn_engine)
     despedirse(conn_engine)
+    with lock_engine:
+        if conn_engine_activa is conn_engine:
+            conn_engine_activa = None
 
 
 def servidor_engine(server, puerto_engine, id_ws):
@@ -325,7 +541,7 @@ def servidor_engine(server, puerto_engine, id_ws):
 ########## MAIN ##########
 
 def main():
-    global central
+    global central, clave_sesion, sesion_criptografica
     if len(sys.argv) != 6 or not sys.argv[1].isdigit() or not sys.argv[3].isdigit():
         print("Uso: python WM_WS_M.py <puerto_engine> <ip_central> <puerto_central> <id_ws> <ubicacion>")
         print('Ejemplo: python WM_WS_M.py 8000 127.0.0.1 9999 WS_01 "Bosque_Dioses"')
@@ -335,9 +551,26 @@ def main():
     addr = (sys.argv[2], int(sys.argv[3]))
     id_ws = sys.argv[4]
     ubicacion = sys.argv[5]
+    credencial = os.environ.get("WM_WS_CREDENTIAL", "").strip()
 
-    if '#' in id_ws or '#' in ubicacion:
-        print("El ID y la ubicación no pueden contener '#' (es el separador del protocolo)")
+    if (
+        not id_ws
+        or not ubicacion
+        or '#' in id_ws
+        or '#' in ubicacion
+        or STX.decode(FORMAT) in id_ws
+        or ETX.decode(FORMAT) in id_ws
+        or STX.decode(FORMAT) in ubicacion
+        or ETX.decode(FORMAT) in ubicacion
+    ):
+        print("[AUTH] ID y ubicación deben respetar el formato del protocolo")
+        return
+
+    try:
+        wm_security.tls_client_context("WM_CENTRAL_TLS_CA")
+        wm_security.tls_server_context("WM_WS_TLS_CERTFILE", "WM_WS_TLS_KEYFILE")
+    except (OSError, RuntimeError, ssl.SSLError) as error:
+        print(f"[TLS] Configuración de certificados incompleta ({type(error).__name__})")
         return
 
     # Se abre antes el puerto del engine: si está ocupado no tiene sentido registrarse
@@ -350,12 +583,42 @@ def main():
         return
     server.listen(1)
 
+    if not credencial:
+        try:
+            opcion = input(
+                "[REGISTRY] Selecciona R para registrar la estación en WM_Registry "
+                "o cualquier otra tecla para cancelar: "
+            ).strip().upper()
+        except EOFError:
+            opcion = ""
+        if opcion not in ("R", "REGISTRAR"):
+            print("[REGISTRY] Alta cancelada; no se ha enviado ninguna solicitud")
+            server.close()
+            return
+        try:
+            credencial = conectar_registry(id_ws, ubicacion)
+        except RegistryClientError as error:
+            print(f"[REGISTRY] {error}")
+            server.close()
+            return
+        print(f"[REGISTRY] Alta completada para '{id_ws}'; credencial conservada en memoria")
+
+    if (
+        not credencial
+        or '#' in credencial
+        or STX.decode(FORMAT) in credencial
+        or ETX.decode(FORMAT) in credencial
+    ):
+        print("[AUTH] La credencial recibida no respeta el formato del protocolo")
+        server.close()
+        return
+
     # La central puede no estar arrancada todavía: se reintenta hasta que conteste.
     # Un rechazo explícito (p. ej. ID ya conectado) sí termina el monitor.
     sock = None
     while sock is None:
         try:
-            sock, respuesta = registrarse(addr, id_ws, ubicacion)
+            sock, respuesta, clave = registrarse(addr, id_ws, ubicacion, credencial)
         except OSError:
             print(f"No se pudo conectar con la central en {addr}, reintentando en {REINTENTO_CENTRAL}s")
             time.sleep(REINTENTO_CENTRAL)
@@ -365,18 +628,26 @@ def main():
             server.close()
             return
 
-    central = sock
+    with lock_central:
+        central = sock
+        clave_sesion = clave
+        generacion_clave += 1
+        sesion_central_disponible.set()
     print(f"Conexión establecida con {addr}")
     print(f"[RESPUESTA CENTRAL]: {respuesta}")
 
     # Hilos del engine y de la central. daemon=True para que mueran con FIN.
     threading.Thread(target=servidor_engine, args=(server, puerto_engine, id_ws), daemon=True).start()
-    threading.Thread(target=mantener_central, args=(addr, id_ws, ubicacion), daemon=True).start()
+    threading.Thread(
+        target=mantener_central,
+        args=(addr, id_ws, ubicacion, credencial),
+        daemon=True,
+    ).start()
 
     salir = False
     while not salir:
         try:
-            msg = input("Introduce comando/estado o 'FIN' para salir: ").strip()
+            msg = input("Comando/estado, 'A' reautenticar o 'FIN' salir: ").strip()
         except EOFError:
             msg = FIN
 
@@ -390,9 +661,19 @@ def main():
                     except OSError:
                         pass
                     despedirse(central)
+                    _desactivar_socket_cifrado(central)
                     central = None
+                    clave_sesion = None
+                    sesion_criptografica = None
+                    generacion_clave += 1
+                    sesion_central_disponible.clear()
             print("[DESCONEXIÓN] Cerrando conexión.")
             salir = True
+        elif msg.upper() in ("A", "REAUTH", "REAUTENTICAR"):
+            if not credencial:
+                print("[AUTH] Falta la credencial original. Obtén/configura una credencial mediante WM_Registry.")
+            elif pedir_reautenticacion():
+                print("[AUTH] Reautenticación solicitada.")
         elif msg:
             respuesta = hablar_central(msg)
             if respuesta is None:
@@ -403,9 +684,77 @@ def main():
     server.close()
 
 
-def conectar_registry():
-    pass    # pendiente: alta y baja en WM_Registry
+def conectar_registry(id_ws, ubicacion):
+    registry_url = os.environ.get("WM_REGISTRY_URL", "").strip().rstrip("/")
+    if not registry_url:
+        raise RegistryClientError("Configura WM_REGISTRY_URL para registrar la estación")
+
+    try:
+        parsed_url = urlsplit(registry_url)
+        hostname = parsed_url.hostname
+        if not hostname or parsed_url.username or parsed_url.password:
+            raise ValueError
+        if parsed_url.query or parsed_url.fragment:
+            raise ValueError
+        loopback = hostname.lower() == "localhost"
+        if not loopback:
+            try:
+                loopback = ipaddress.ip_address(hostname).is_loopback
+            except ValueError:
+                loopback = False
+        if parsed_url.scheme != "https" and not (
+            parsed_url.scheme == "http" and loopback
+        ):
+            raise ValueError
+    except ValueError:
+        raise RegistryClientError(
+            "WM_REGISTRY_URL debe usar HTTPS (HTTP solo se permite en localhost)"
+        ) from None
+
+    request = Request(
+        f"{registry_url}/api/v1/estaciones",
+        data=json.dumps({"id": id_ws, "ubicacion": ubicacion}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=TIMEOUT_REGISTRY) as response:
+            body = response.read(16 * 1024 + 1)
+            status = response.status
+    except HTTPError as error:
+        if error.code == 409:
+            raise RegistryClientError(
+                "La estación ya existe; configura WM_WS_CREDENTIAL con la credencial "
+                "del alta original"
+            ) from None
+        raise RegistryClientError(
+            f"WM_Registry rechazó el alta (HTTP {error.code})"
+        ) from None
+    except (URLError, OSError, TimeoutError):
+        raise RegistryClientError("No se pudo conectar de forma segura con WM_Registry") from None
+
+    if status != 201 or len(body) > 16 * 1024:
+        raise RegistryClientError("WM_Registry devolvió una respuesta no válida")
+    try:
+        payload = json.loads(body.decode("utf-8"))
+        station = payload["estacion"]
+        credential = payload["credencial"]
+    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError):
+        raise RegistryClientError("WM_Registry devolvió una respuesta no válida") from None
+
+    if (
+        not isinstance(station, dict)
+        or station.get("id") != id_ws
+        or station.get("estado_registro") != "REGISTERED"
+        or not isinstance(credential, str)
+        or not credential
+        or len(credential) > 256
+        or any(character in credential for character in ("#", STX.decode(FORMAT), ETX.decode(FORMAT)))
+    ):
+        raise RegistryClientError("WM_Registry devolvió datos de alta no válidos")
+    return credential
 
 
-print("****** WELCOME TO OUR BRILLIANT SD UA CURSO 2026/2027 SOCKET CLIENT ****")
-main()
+if __name__ == "__main__":
+    print("****** WELCOME TO OUR BRILLIANT SD UA CURSO 2026/2027 SOCKET CLIENT ****")
+    main()

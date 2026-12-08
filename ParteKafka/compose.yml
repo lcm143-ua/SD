@@ -28,3 +28,19 @@ services:
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
       CLUSTER_ID: "gTBb85_WRXu6oQgq-brTQw"
+
+  fo-gateway:
+    profiles: ["fo-gateway"]
+    build:
+      context: ..
+      dockerfile: Dockerfile.gateway
+    depends_on:
+      - broker
+    ports:
+      - 8081:8081
+    environment:
+      KAFKA_HOST: broker
+      KAFKA_PORT: 29092
+      WM_FO_GATEWAY_PORT: 8081
+      WM_FO_GATEWAY_PROXY_MODE: direct
+      WM_FO_GATEWAY_HMAC_KEY: ${WM_FO_GATEWAY_HMAC_KEY:-}

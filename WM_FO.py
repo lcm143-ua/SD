@@ -1,11 +1,15 @@
-# Aplicación del operario de campo: pide riegos a la central y sigue su evolución.
-# Toda la comunicación es por Kafka (no hay sockets con la central).
+# Aplicación del operario de campo: las peticiones pasan por el gateway y las
+# respuestas siguen llegando desde la central por Kafka.
 import sys
 import threading
 import time
 import queue
 import logging
-from kafka import KafkaProducer, KafkaConsumer   # pip install kafka-python
+import json
+import os
+import urllib.error
+import urllib.request
+from kafka import KafkaConsumer   # pip install kafka-python
 
 FORMAT = 'utf-8'
 FIN = "FIN"
@@ -25,7 +29,6 @@ FINALES = ("DENEGADO", "RESUMEN")
 logging.getLogger("kafka").setLevel(logging.CRITICAL)
 
 id_operario = None
-productor = None
 consumidor_listo = threading.Event()
 
 # El hilo de Kafka deja aquí los mensajes para el que está procesando el fichero
@@ -37,17 +40,7 @@ procesando_fichero = threading.Event()
 respuesta_central = threading.Event()
 
 
-########## KAFKA ##########
-
-def conectar_kafka(bootstrap):
-    global productor
-    while productor is None:
-        try:
-            productor = KafkaProducer(bootstrap_servers=bootstrap, max_block_ms=2000)
-        except Exception:
-            print(f"[KAFKA] No se puede conectar con el broker {bootstrap}, reintentando en {REINTENTO_KAFKA}s")
-            time.sleep(REINTENTO_KAFKA)
-    print(f"[KAFKA] Conectado al broker {bootstrap}")
+########## RESPUESTAS KAFKA ##########
 
 
 def escuchar_respuestas(bootstrap):
@@ -102,16 +95,33 @@ def vigilar_central():
 
 
 def enviar(mensaje, vigilar=False):
-    # vigilar=True: petición manual, se avisa si la central no contesta
-    if productor is None or not consumidor_listo.is_set():
-        print("[KAFKA] Todavía no hay conexión con el broker, prueba en unos segundos")
+    # Las peticiones pasan por el gateway; las respuestas siguen llegando por Kafka.
+    if not consumidor_listo.is_set():
+        print("[KAFKA] Todavía no hay conexión con el topic de respuestas, prueba en unos segundos")
+        return False
+    gateway_url = os.environ.get("WM_FO_GATEWAY_URL")
+    if not gateway_url:
+        print("[GATEWAY] Falta configurar WM_FO_GATEWAY_URL")
         return False
     respuesta_central.clear()
     try:
-        productor.send(TOPIC_PETICIONES, key=id_operario.encode(FORMAT), value=mensaje.encode(FORMAT))
-        productor.flush(5)
-    except Exception as e:
-        print(f"[KAFKA] No se ha podido enviar la petición: {e}")
+        payload = json.dumps({"message": mensaje}, separators=(",", ":")).encode(FORMAT)
+        request = urllib.request.Request(
+            gateway_url.rstrip("/") + "/api/v1/peticiones",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            result = json.loads(response.read(1024).decode(FORMAT))
+            if (
+                response.status != 202 or not isinstance(result, dict)
+                or result.get("ok") is not True
+            ):
+                print("[GATEWAY] No se ha podido enviar la petición")
+                return False
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
+        print(f"[GATEWAY] No se ha podido enviar la petición ({type(error).__name__})")
         return False
     if vigilar:
         threading.Thread(target=vigilar_central, daemon=True).start()
@@ -234,7 +244,6 @@ def main():
         print("El ID del operario no puede contener '#' (es el separador del protocolo)")
         return
 
-    threading.Thread(target=conectar_kafka, args=(bootstrap,), daemon=True).start()
     threading.Thread(target=escuchar_respuestas, args=(bootstrap,), daemon=True).start()
 
     if len(sys.argv) == 5:
@@ -271,5 +280,6 @@ def main():
             mostrar_menu()
 
 
-print("****** WM_FO - APLICACIÓN DEL OPERARIO ****")
-main()
+if __name__ == "__main__":
+    print("****** WM_FO - APLICACIÓN DEL OPERARIO ****")
+    main()

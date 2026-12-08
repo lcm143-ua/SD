@@ -4,6 +4,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY Central/WM_Central.py Central/InvernaliaZonas.png ./
+COPY WM_Security.py WM_FO_Gateway.py ./
 
 # Sin pantalla: solo panel web. La salida sin buffer para verla en los logs de Railway.
 ENV PYTHONUNBUFFERED=1 WM_GUI=0
