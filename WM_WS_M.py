@@ -484,6 +484,9 @@ def vigilar_engine(conn_engine, id_ws): # vigila la salud del engine (KO o silen
             if central_ok != central_avisada:
                 send(conn_engine, f"{CENTRAL}#{central_ok}")
                 central_avisada = central_ok
+            if clave != clave_avisada:
+                send(conn_engine, f"CLAVE#{clave or 'NINGUNA'}")
+                clave_avisada = clave
             send(conn_engine, HEALTH)
             respuesta = receive(conn_engine)
         except OSError:  # incluye socket.timeout y conexión reseteada
@@ -532,10 +535,253 @@ def servidor_engine(server, puerto_engine, id_ws):
                 print(f"\n[ENGINE] Ningún engine conectado en {TIMEOUT_ENGINE}s")
                 cambiar_estado(id_ws, LEAK)
             continue
+        except OSError:     # main ha cerrado el socket al salir (opción 0)
+            return
 
         print(f"\n[ENGINE] Engine conectado desde {addr_engine}")
         vigilar_engine(conn_engine, id_ws)
         print(f"[ENGINE] Esperando reconexión del engine en el puerto {puerto_engine}")
+
+########## CREDENCIALES PARA EL REGISTRY ##########
+
+def fichero_credencial(id_ws):
+    return FICHERO_CREDENCIALES.format(id_ws)
+
+def cargar_credenciales(id_ws):
+    global token #esto no me gusta global, lo dejamos de momento para probar
+    token = None
+    if os.path.exists(fichero_credencial(id_ws)):
+        with open(fichero_credencial(id_ws), encoding="utf-8") as f:
+            datos = json.load(f)
+        token = datos.get("token") #da None
+
+def guardar_credenciales(id_ws):
+    with open(fichero_credencial(id_ws), "w", encoding="utf-8") as f:
+        json.dump({"id": id_ws, "token": token}, f)
+
+
+def borrar_credenciales(id_ws):
+    global token
+    token = None
+    if os.path.exists(fichero_credencial(id_ws)):
+        os.remove(fichero_credencial(id_ws))
+        
+        
+########## DAR DE ALTA Y BAJA ##########
+def verificacion(): #registry en railway: cert publico valido --> verificacion normal
+    return True if "railway.app" in url_registry else CERT
+
+def peticion_registry(metodo, id_ws, **kwargs):
+    try:
+        return requests.request(metodo, f"{url_registry}/api/ws/{id_ws}",verify=verificacion(), timeout=5, **kwargs)
+    except requests.exceptions.SSLError:
+        print("[REGISTRY] Certificado NO válido: no se envía nada (¿MITM o certificado equivocado?)")
+    except requests.RequestException as e:
+        print(f"[REGISTRY] No se puede conectar con WM_Registry ({type(e).__name__})")
+    return None
+
+
+def alta_registry(id_ws, ubicacion):
+    global token
+    r = peticion_registry("PUT", id_ws, json={"ubicacion": ubicacion})
+    if r is None:
+        return
+    if r.status_code == 201:
+        token = r.json()["token"]
+        guardar_credenciales(id_ws)
+        print(f"[REGISTRY] Alta correcta de {id_ws}. Credenciales guardadas en {fichero_credencial(id_ws)}")
+        cambio_estado.set()
+    elif r.status_code == 409:
+        print(f"[REGISTRY] {id_ws} ya estaba dada de alta")
+    else:
+        print(f"[REGISTRY] Alta rechazada: HTTP {r.status_code} {r.text}")
+
+
+def baja_registry(id_ws):
+    if token is None:
+        print("[REGISTRY] No hay credenciales: primero hay que darse de alta")
+        return
+    r = peticion_registry("DELETE", id_ws, headers={"Authorization": f"Bearer {token}"})
+    if r is None:
+        return
+    if r.status_code in (200, 404):
+        borrar_credenciales(id_ws)
+        cerrar_central()
+        print(f"[REGISTRY] Baja de {id_ws} hecha. Desconectada de la Central")
+    else:
+        print(f"[REGISTRY] Baja rechazada: HTTP {r.status_code} {r.text}")
+
+########## CONECTARSE A CENTRAL ##########
+def conectr_tls(addr):
+    ctx = ssl.create_default_context(cafile = CERT)
+    ctx.check_hostname = False
+    sock = socket.create_connection(addr, timeout = TIMEOUT_CENTRAL)
+    try:
+        return ctx.wrap_socket(sock)
+    except OSError:
+        sock.close()
+        raise
+    
+def autenticarse(addr, id_ws):
+    # Conecta por TLS, hace el handshake y envía AUTH.
+    # Devuelve:
+    #   (sock, respuesta) -> autenticada
+    #   (None, respuesta) -> la central ha rechazado las credenciales
+    #   (None, None)      -> no se ha podido conectar (se reintentará)
+    global clave
+    sock = None
+    try:
+        sock = conectr_tls(addr)
+        saludar(sock)
+    except OSError as e:                # ssl.SSLError también es un OSError
+        if isinstance(e, ssl.SSLError):
+            print(f"\n[CENTRAL] Certificado de la Central NO válido ({e.reason}): no se envían credenciales")
+        if sock is not None:
+            sock.close()
+        return None, None
+    respuesta = enviar_y_recibir(sock, f"AUTH#{id_ws}#{token}")
+    if respuesta is None or not respuesta.startswith("ACK#AUTH_OK#"):
+        despedirse(sock)
+        return None, respuesta 
+    clave = respuesta.split("#")[3]
+    return sock, respuesta
+
+########## HABLAR CON CENTRAL ##########
+def enviar_y_recibir(sock, msg):
+    # Único sitio donde se capturan los fallos de red con la central.
+    # Devuelve la respuesta, o None si la conexión se ha perdido.
+    try:
+        send(sock, msg)
+        return receive(sock)
+    except OSError:     # incluye socket.timeout y conexión reseteada
+        return None
+
+
+def hablar_central(msg):
+    # Envía un mensaje a la central y devuelve su respuesta (None si no hay conexión).
+    # Si la conexión falla se da por perdida y el hilo de la central la recupera.
+    global central, clave
+    with lock_central:
+        if central is None:
+            return None
+        respuesta = enviar_y_recibir(central, msg)
+        if respuesta is None:
+            central.close()
+            central = None
+    if respuesta is not None and respuesta.startswith("NACK#CLAVE_REVOCADA"):
+        if clave is not None:
+            print("\n[SEGURIDAD] La Central ha REVOCADO la clave: WS fuera de servicio."
+                  " Usa la opción 3 para obtener una nueva")
+        clave = None
+    return respuesta
+    
+def mantener_central(addr, id_ws):
+    global central, auth_rechazada
+    estado_notificado = AVAILABLE   # la central nos deja en AVAILABLE al autenticarnos
+    caida_avisada = False
+
+    while not saliendo.is_set():
+        cambio_estado.wait(INTERVALO_LATIDO)
+        if saliendo.is_set():
+            break
+
+        if central is None:
+            if token is None or auth_rechazada:
+                cambio_estado.clear()
+                continue    
+            if not caida_avisada:
+                print(f"\n[CENTRAL] Sin conexión, intentando autenticarse cada {REINTENTO_CENTRAL}s")
+                caida_avisada = True
+            sock, respuesta = autenticarse(addr, id_ws)
+            if sock is None:
+                if respuesta is not None:
+                    print(f"\n[CENTRAL] Autenticación rechazada: {respuesta}. Usa la opción 3 para reintentar")
+                    auth_rechazada = True   
+                    caida_avisada = False
+                time.sleep(REINTENTO_CENTRAL)
+            else:
+                with lock_central:
+                    central = sock
+                print(f"\n[CENTRAL] Autenticada. Clave de cifrado recibida ({clave[:6]}...)")
+                estado_notificado = AVAILABLE
+                caida_avisada = False
+            continue
+        
+        cambio_estado.clear()
+        estado = estado_ws
+        if estado != estado_notificado:
+            respuesta = hablar_central(f"ESTADO#{id_ws}#{estado}")
+            if respuesta is not None:
+                estado_notificado = estado
+                print(f"[RESPUESTA CENTRAL]: {respuesta}")
+        else:
+            hablar_central(f"PING#{id_ws}")
+
+
+######### CAMBIAMOS EL ESTADO #######
+def cambiar_estado(id_ws, nuevo_estado):
+    global estado_ws
+    if nuevo_estado != estado_ws:
+        estado_ws = nuevo_estado
+        print(f"\n[ESTADO] {id_ws} pasa a {nuevo_estado}")
+        cambio_estado.set()
+        
+
+
+########## CERRARCENTRAL ##########
+def cerrar_central():
+    global central, clave 
+    with lock_central:
+        if central is not None:
+            try:
+                send(central, FIN)
+            except OSError:
+                pass
+            despedirse(central)
+            central = None
+    clave = None
+
+def volver_autenticar(id_ws):
+    global auth_rechazada, clave
+    if token is None:
+        print("[CENTRAL] No hay credenciales: primero hay que darse de alta (opción 1)")
+        return
+    auth_rechazada = False 
+    if central is None:
+        print("[CENTRAL] Sin conexión: se autenticará en segundo plano en cuanto conecte")
+        cambio_estado.set()
+        return
+    respuesta = hablar_central(f"AUTH#{id_ws}#{token}")
+    if respuesta is not None and respuesta.startswith("ACK#AUTH_OK#"):
+        clave = respuesta.split("#")[3]
+        print(f"[CENTRAL] Autenticada. Clave nueva recibida ({clave[:6]}...)")
+    else:
+        print(f"[CENTRAL] Autenticación rechazada: {respuesta}")
+        
+        
+########## MENÚ ##########
+
+MENU = """
+=============== WM_WS_M  {id} ===============
+  1. Alta en WM_Registry
+  2. Baja en WM_Registry
+  3. Autenticarse en la Central (clave nueva)
+  4. Ver estado
+  5. Enviar un comando a la Central
+  M. Ver este menú
+  0. Salir
+============================================="""
+
+
+def ver_estado(id_ws, ubicacion, addr):
+    print(f"  WS:          {id_ws} ({ubicacion})")
+    print(f"  Registry:    {url_registry} -> {'dada de alta' if token else 'SIN ALTA'}")
+    print(f"  Central:     {addr[0]}:{addr[1]} -> {'conectada' if central else 'SIN CONEXIÓN'}")
+    if clave:
+        print(f"  Clave:       {clave[:6]}... (vigente)")
+    else:
+        print(f"  Clave:       ninguna{' (autenticación rechazada)' if auth_rechazada else ''}")
+    print(f"  Estado WS:   {estado_ws}")
 
 
 ########## MAIN ##########
@@ -644,14 +890,27 @@ def main():
         daemon=True,
     ).start()
 
-    salir = False
-    while not salir:
+    print(MENU.format(id=id_ws))
+    while not saliendo.is_set():
         try:
             msg = input("Comando/estado, 'A' reautenticar o 'FIN' salir: ").strip()
         except EOFError:
-            msg = FIN
-
-        if msg == FIN:
+            opcion = "0"
+        if opcion == "1":
+            alta_registry(id_ws, ubicacion)
+        elif opcion == "2":
+            baja_registry(id_ws)
+        elif opcion == "3":
+            volver_autenticar(id_ws)
+        elif opcion == "4":
+            ver_estado(id_ws, ubicacion, addr)
+        elif opcion == "5":
+            msg = input("  Comando: ").strip()
+            respuesta = hablar_central(msg) if msg else None
+            print(f"[RESPUESTA CENTRAL]: {respuesta}" if respuesta else "[CENTRAL] Sin conexión con la central")
+        elif opcion.upper() == "M":
+            print(MENU.format(id=id_ws))
+        elif opcion in ("0", FIN):
             saliendo.set()
             cambio_estado.set()     # despierta al hilo de la central para que termine
             with lock_central:
