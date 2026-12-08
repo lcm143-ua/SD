@@ -44,6 +44,8 @@ HEALTH = "HEALTH"       # el monitor lo envía cada segundo
 OK = "OK"               # respuesta del engine si todo va bien
 KO = "KO"               # respuesta del engine si detecta avería (fuga)
 CENTRAL = "CENTRAL"     # CENTRAL#OK / CENTRAL#KO: el monitor avisa al engine si hay sesión con la central
+SIN_CLAVE = "SIN_CLAVE" # primer mensaje al engine si no hay clave (sin autenticar o revocada)
+CLAVE_REVOCADA = "CLAVE_REVOCADA"   # motivo de NACK#AUTH_KO#... cuando la central ha revocado la clave
 INTERVALO_HEALTH = 1    # segundos entre HEALTH
 TIMEOUT_ENGINE = 3      # segundos sin respuesta (o sin conexión) del engine = avería
 
@@ -79,6 +81,7 @@ lock_central = threading.Lock()
 url_registry = None
 credencial = None               # secreto que da el Registry en el alta (nunca se imprime)
 auth_rechazada = False          # la central dijo AUTH_KO: no se reintenta solo (opción 3)
+renovar_clave = False           # opción 3: la próxima autenticación pide clave nueva (RENOVAR)
 
 # estado_ws lo escribe el hilo del engine; el hilo de la central lo comunica.
 estado_ws = AVAILABLE
@@ -386,16 +389,18 @@ def baja_registry(id_ws):
 ########## CONEXIÓN CON LA CENTRAL ##########
 
 def autenticarse(addr, id_ws, ubicacion):
-    # Conecta por TLS, hace el handshake y envía REGISTER con la credencial.
+    # Conecta por TLS, hace el handshake y envía REGISTER (o RENOVAR, si se ha pedido
+    # clave nueva con la opción 3) con la credencial del Registry.
     # Devuelve (socket, clave, sesión). Lanza AutenticacionRechazada si la central
     # dice NACK#AUTH_KO y OSError si no se puede hablar con ella.
+    comando = "RENOVAR" if renovar_clave else "REGISTER"
     sock = socket.create_connection(addr, timeout=TIMEOUT_CENTRAL)
     try:
         contexto = wm_security.tls_client_context("WM_CENTRAL_TLS_CA")
         nombre = os.environ.get("WM_CENTRAL_TLS_SERVER_NAME", addr[0])
         sock = contexto.wrap_socket(sock, server_hostname=nombre)
         saludar(sock)
-        send(sock, f"REGISTER#{id_ws}#{ubicacion}#{credencial}")
+        send(sock, f"{comando}#{id_ws}#{ubicacion}#{credencial}")
         respuesta = receive(sock)
     except (OSError, RuntimeError):
         sock.close()
@@ -484,6 +489,7 @@ def mantener_central(addr, id_ws, ubicacion):
     #   - comunica los cambios de estado (solo transiciones)
     #   - si no hay nada que contar envía un PING para que la central sepa que seguimos vivos
     global central, clave_sesion, sesion_criptografica, generacion_clave, auth_rechazada, clave_desde
+    global renovar_clave
     estado_notificado = AVAILABLE   # la central nos deja en AVAILABLE al autenticarnos
     caida_avisada = False
 
@@ -499,7 +505,13 @@ def mantener_central(addr, id_ws, ubicacion):
             try:
                 sock, clave, sesion = autenticarse(addr, id_ws, ubicacion)
             except AutenticacionRechazada as e:
-                print(f"\n[CENTRAL] Autenticación rechazada ({e}). Usa la opción 3 para reintentar")
+                if str(e) == CLAVE_REVOCADA:
+                    # La central ha cerrado la sesión al revocar y no deja volver con
+                    # REGISTER: la WS queda fuera de servicio hasta la opción 3
+                    print("\n[SEGURIDAD] La Central ha REVOCADO la clave: WS fuera de servicio."
+                          " Usa la opción 3 para obtener una clave nueva")
+                else:
+                    print(f"\n[CENTRAL] Autenticación rechazada ({e}). Usa la opción 3 para reintentar")
                 auth_rechazada = True   # con la misma credencial fallaría siempre
                 caida_avisada = False
                 continue
@@ -520,7 +532,9 @@ def mantener_central(addr, id_ws, ubicacion):
                 generacion_clave += 1
                 clave_desde = time.time()
             _cerrar_engine_activo()     # el engine se reconecta y recibe la clave nueva
-            print(f"\n[CENTRAL] Autenticada. Sesión {sesion}, clave recibida (huella {huella(clave)})")
+            print(f"\n[CENTRAL] Autenticada{' con clave NUEVA' if renovar_clave else ''}."
+                  f" Sesión {sesion}, clave recibida (huella {huella(clave)})")
+            renovar_clave = False
             estado_notificado = AVAILABLE
             caida_avisada = False
             continue
@@ -537,12 +551,14 @@ def mantener_central(addr, id_ws, ubicacion):
 
 
 def reautenticar():
-    # Opción 3: pide una clave nueva a la central (por ejemplo, tras una revocación)
-    global auth_rechazada
+    # Opción 3: pide una clave nueva a la central (por ejemplo, tras una revocación).
+    # Se cierra la sesión actual y el hilo de la central se autentica con RENOVAR.
+    global auth_rechazada, renovar_clave
     if credencial is None:
         print("[CENTRAL] No hay credenciales: primero hay que darse de alta (opción 1)")
         return
     auth_rechazada = False
+    renovar_clave = True
     with lock_central:
         anterior = _invalidar_sesion()
     if anterior is not None:
@@ -589,7 +605,10 @@ def vigilar_engine(conn_engine, id_ws):
     conectado = False
     try:
         if clave is None:
-            pass    # sin clave el engine no puede trabajar: se le cierra y reintenta
+            # Sin clave el engine no puede trabajar: se le dice por qué y se le cierra
+            # (reintenta cada 3 s y recibirá la clave en cuanto la haya)
+            if aceptar_saludo(conn_engine):
+                send(conn_engine, SIN_CLAVE)
         elif aceptar_saludo(conn_engine):
             # Cada conexión del engine tiene su propia sub-sesión dentro de la de la central
             n = wm_security.next_sequence(wm_security.station_state_db_path(id_ws),

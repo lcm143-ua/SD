@@ -37,6 +37,7 @@ OK = "OK"               # todo funciona
 KO = "KO"               # avería simulada (fuga)
 CENTRAL = "CENTRAL"     # CENTRAL#OK / CENTRAL#KO: el monitor nos dice si tiene conexión con la central
 SIN_CENTRAL = "Imposible conectar con WM_Central"
+SIN_CLAVE = "SIN_CLAVE"  # el monitor no tiene clave de la central (sin autenticar o revocada)
 REINTENTO_MONITOR = 3   # segundos entre intentos de conexión al monitor
 TIMEOUT_MONITOR = 5     # segundos sin recibir nada del monitor = monitor caído (envía HEALTH cada segundo)
 
@@ -571,6 +572,7 @@ def atender_monitor(addr_monitor): # habla por sockets con WM_WS_M, recibe el ID
     # Si el monitor se cae, vuelve a intentarlo cada REINTENTO_MONITOR segundos.
     global id_ws, clave_sesion, sesion_criptografica, sesion_engine
     global monitor_conectado, central_conectada
+    ultimo_aviso = None     # mientras no cambie la situación no se repite el aviso cada 3 s
 
     while True:
         monitor_conectado = False
@@ -590,13 +592,15 @@ def atender_monitor(addr_monitor): # habla por sockets con WM_WS_M, recibe el ID
             conn = context.wrap_socket(conn, server_hostname=server_name)
             saludar(conn)
         except (OSError, RuntimeError, ssl.SSLError):
-            print(f"\n[MONITOR] No se puede conectar a {addr_monitor}, reintentando en {REINTENTO_MONITOR}s")
+            if ultimo_aviso != "SIN_MONITOR":
+                print(f"\n[MONITOR] No se puede conectar a {addr_monitor}, reintentando cada {REINTENTO_MONITOR}s")
+                ultimo_aviso = "SIN_MONITOR"
             time.sleep(REINTENTO_MONITOR)
             continue
 
-        print(f"\n[MONITOR] Conectado al monitor en {addr_monitor}")
         conectado = True
         identidad_recibida = False
+        sin_clave = False
         while conectado:
             try:
                 mensaje = receive(conn) # recibe el mensaje del monitor
@@ -607,6 +611,9 @@ def atender_monitor(addr_monitor): # habla por sockets con WM_WS_M, recibe el ID
                 mensaje = None
 
             if mensaje is None:
+                conectado = False
+            elif not identidad_recibida and mensaje == SIN_CLAVE:
+                sin_clave = True
                 conectado = False
             elif not identidad_recibida:
                 try:
@@ -621,7 +628,9 @@ def atender_monitor(addr_monitor): # habla por sockets con WM_WS_M, recibe el ID
                         wm_security.station_state_db_path(estacion),
                     )
                     identidad_recibida = True
-                    print(f"[MONITOR] ID asignado a este engine: {estacion}")
+                    ultimo_aviso = None
+                    print(f"\n[MONITOR] Conectado al monitor en {addr_monitor}")
+                    print(f"[MONITOR] ID asignado a este engine: {estacion}. Clave de cifrado recibida")
             elif mensaje.startswith("ID#"):
                 print("[MONITOR] Identidad inesperada; se cierra la conexión")
                 conectado = False
@@ -648,10 +657,17 @@ def atender_monitor(addr_monitor): # habla por sockets con WM_WS_M, recibe el ID
         sesion_engine = None
         id_ws = None
         id_asignado.clear()
-        print("\n[ESTADO] Estación AVERIADA: sin monitor no se aceptan riegos")
+        if sin_clave:
+            # Monitor vivo pero sin clave: no se puede cifrar nada con la central
+            if ultimo_aviso != SIN_CLAVE:
+                print("\n[SEGURIDAD] El monitor no tiene clave de la Central (sin autenticar o revocada):"
+                      " estación FUERA DE SERVICIO, no se aceptan riegos")
+                ultimo_aviso = SIN_CLAVE
+        elif identidad_recibida:
+            print("\n[ESTADO] Estación AVERIADA: sin monitor no se aceptan riegos")
+            print(f"[MONITOR] Conexión con el monitor perdida, reintentando en {REINTENTO_MONITOR}s")
         if parar_riego(FIN_SIN_MONITOR):
             print("[AVERÍA] Riego en curso cortado: nadie vigila la estación")
-        print(f"[MONITOR] Conexión con el monitor perdida, reintentando en {REINTENTO_MONITOR}s")
         time.sleep(REINTENTO_MONITOR)
 
 

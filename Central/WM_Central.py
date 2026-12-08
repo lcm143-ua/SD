@@ -2347,17 +2347,23 @@ def _comprobar_identidad(fila, ubicacion, credencial):
         return False, "UBICACION_INCORRECTA", "ubicación no válida"
     return True, "", ""
 
+MOTIVO_CLAVE_REVOCADA = "CLAVE_REVOCADA"
+
+
 def registrar_estacion(
-        id_estacion, ubicacion, credencial, conn, addr, sector_idx=None, devolver_clave=False):
+        id_estacion, ubicacion, credencial, conn, addr, sector_idx=None, devolver_clave=False,
+        renovar=False):
     # La identidad se valida contra Registry antes de marcar la estación conectada.
     # Cada intento, correcto o fallido, queda en la auditoría (sin credenciales).
+    # renovar=True (comando RENOVAR, opción 3 del monitor) es lo único que restaura
+    # una clave revocada: un REGISTER normal se rechaza con CLAVE_REVOCADA.
     with lock_estaciones:
         estacion_previa = estaciones.get(id_estacion)
         clave_restaurada = bool(
             estacion_previa is not None
             and estacion_previa.get("clave_revocada", False))
     ok, motivo, codigo, clave = _registrar_estacion(
-        id_estacion, ubicacion, credencial, conn, addr, sector_idx)
+        id_estacion, ubicacion, credencial, conn, addr, sector_idx, renovar)
     # La auditoría se escribe fuera de la transacción y del lock de estaciones
     auditar(
         "WS_AUTHENTICATION",
@@ -2369,13 +2375,14 @@ def registrar_estacion(
         details={
             "key_restored": bool(ok and clave_restaurada),
             "result_code": "OK" if ok else codigo,
+            "request_kind": "RENOVAR" if renovar else "REGISTER",
         },
     )
     if devolver_clave:
         return ok, motivo, clave
     return ok, motivo
 
-def _registrar_estacion(id_estacion, ubicacion, credencial, conn, addr, sector_idx):
+def _registrar_estacion(id_estacion, ubicacion, credencial, conn, addr, sector_idx, renovar=False):
     # Primera comprobación, sin bloquear nada: descarta rápido a quien no está registrado
     conexion = sqlite3.connect(DB_PATH)
     try:
@@ -2414,6 +2421,11 @@ def _registrar_estacion(id_estacion, ubicacion, credencial, conn, addr, sector_i
                  and estacion_previa.get("clave_revocada", False))
                 or (session_existente and not clave_existente)
             )
+            if rotar_sesion and not renovar:
+                # Clave revocada: la WS sigue fuera de servicio hasta que su monitor
+                # pida expresamente una clave nueva (RENOVAR, opción 3 del menú)
+                conexion.rollback()
+                return False, MOTIVO_CLAVE_REVOCADA, MOTIVO_CLAVE_REVOCADA, None
             if estacion_previa is not None and estacion_previa.get("clave_revocada", False):
                 conexion.execute("DELETE FROM station_keys WHERE StationID = ?", (id_estacion,))
             session_id = _obtener_sesion_criptografica(
@@ -2839,8 +2851,10 @@ def atender_mensaje(conn, addr, msg, id_estacion_actual):
     comando = partes[0]
 
     if id_estacion_actual is None:
+        # REGISTER#id#ubicacion#credencial: autenticación normal.
+        # RENOVAR#id#ubicacion#credencial: igual, pero pide clave nueva si estaba revocada.
         if (
-            comando != "REGISTER"
+            comando not in ("REGISTER", "RENOVAR")
             or len(partes) not in (4, 5)
             or not all(partes[1:4])
             or (len(partes) == 5 and not partes[4].isdigit())
@@ -2853,9 +2867,9 @@ def atender_mensaje(conn, addr, msg, id_estacion_actual):
         id_estacion, ubicacion, credencial = partes[1:4]
         sector_idx = int(partes[4]) if len(partes) == 5 else None
         try:
-            ok, _, clave = registrar_estacion(
+            ok, motivo, clave = registrar_estacion(
                 id_estacion, ubicacion, credencial, conn, addr, sector_idx,
-                devolver_clave=True
+                devolver_clave=True, renovar=comando == "RENOVAR"
             )
         except (sqlite3.Error, StationKeyError) as e:
             print("[AUTH] No se pudo completar la autenticación; conexión rechazada")
@@ -2897,6 +2911,11 @@ def atender_mensaje(conn, addr, msg, id_estacion_actual):
                 raise
             return id_estacion, True
 
+        if motivo == MOTIVO_CLAVE_REVOCADA:
+            # La credencial es buena (ya se ha comprobado): se le puede decir el motivo
+            log(f"[AUTH] '{_limpiar(id_estacion)}' tiene la clave revocada: sigue fuera de servicio hasta que pida una nueva")
+            send_msg(conn, f"NACK#AUTH_KO#{MOTIVO_CLAVE_REVOCADA}")
+            return None, False
         print("[AUTH] Estación rechazada")
         send_msg(conn, "NACK#AUTH_KO")
         return None, False
@@ -3492,7 +3511,7 @@ PAGINA_WEB = """<!doctype html>
   select, input, button { font: inherit; padding: 6px 10px; border: 1px solid #d9dee5; border-radius: 4px; }
   input { width: 90px; }
   button { color: #fff; border: 0; font-weight: 600; cursor: pointer; }
-  .regar { background: #2e7d32; } .bloquear { background: #ef6c00; } .activar { background: #1e88e5; }
+  .regar { background: #2e7d32; } .bloquear { background: #ef6c00; } .activar { background: #1e88e5; } .revocar { background: #c62828; }
   #log { background: #1e2836; color: #d8dee9; font: 12px Consolas, monospace; height: 260px; overflow-y: auto; padding: 8px; white-space: pre-wrap; margin: 0; }
   .error { color: #ff6b6b; } .aviso { color: #ffb454; } .ok { color: #7ed491; } .info { color: #7fb8ff; }
   #mapa { position: relative; width: 500px; max-width: 100%; aspect-ratio: 5 / 4; background: #f5f7fa url(/mapa) 0 0 / 100% 100%; border: 1px solid #d9dee5; }
@@ -3517,7 +3536,10 @@ PAGINA_WEB = """<!doctype html>
       <div class="controles" style="margin-top:10px">
       <label>Alta WS <input id="alta_id" placeholder="WS_06"></label>
       <label>Ubicación <select id="alta_ubicacion"></select></label>
-      <button class="activar" onclick="alta()">DAR DE ALTA</button></div></div>
+      <button class="activar" onclick="alta()">DAR DE ALTA</button></div>
+      <div class="controles" style="margin-top:10px">
+      <label>Revocar clave <select id="revocar"></select></label>
+      <button class="revocar" onclick="revocar()">REVOCAR CLAVE</button></div></div>
     <div class="tarjeta"><h2>REGISTRO DE EVENTOS</h2><pre id="log"></pre></div>
   </div>
   <div class="columna"><div class="tarjeta"><h2>MAPA DE SECTORES</h2><div id="mapa"></div></div></div>
@@ -3569,6 +3591,12 @@ async function refrescar() {
     });
     destino.value = [...destino.options].some(o => o.value == elegido) ? elegido : "TODAS";
 
+    // Solo se pueden revocar las WS dadas de alta en el Registry que tienen clave
+    const rev = document.getElementById("revocar"), revElegida = rev.value;
+    rev.length = 0;
+    d.revocables.forEach(id => rev.add(new Option(id)));
+    if (d.revocables.includes(revElegida)) rev.value = revElegida;
+
     const log = document.getElementById("log"), texto = d.log.join("\\n");
     if (texto != ultimoLog) {
       ultimoLog = texto; log.textContent = "";
@@ -3580,20 +3608,47 @@ async function refrescar() {
   }
 }
 
-async function orden(accion) {
-  await fetch("/api/orden", {method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({accion: accion, estacion: document.getElementById("destino").value,
-                          limite: parseInt(document.getElementById("limite").value)})});
-  refrescar();
+// Las acciones exigen el token del panel (WM_PANEL_TOKEN). Se pide la primera vez
+// y se guarda solo mientras dure la pestaña (sessionStorage).
+let token = sessionStorage.getItem("wm_panel_token") || "";
+
+async function enviar(url, cuerpo) {
+  for (let intento = 0; intento < 2; intento++) {
+    const r = await fetch(url, {method: "POST",
+      headers: {"Content-Type": "application/json", "Authorization": "Bearer " + token},
+      body: JSON.stringify(cuerpo)});
+    if (r.status == 401) {
+      token = prompt("Token del panel de la Central (WM_PANEL_TOKEN):") || "";
+      sessionStorage.setItem("wm_panel_token", token);
+      if (!token) return;
+      continue;
+    }
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const e = d.error || {};
+      alert(typeof e == "string" ? e : (e.message || ("Error HTTP " + r.status)));
+    }
+    refrescar();
+    return d;
+  }
 }
 
-async function alta() {
-  // El resultado (o el error) aparece en el registro de eventos
-  await fetch("/api/alta", {method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({estacion: document.getElementById("alta_id").value,
-                          ubicacion: document.getElementById("alta_ubicacion").value})});
+function orden(accion) {
+  enviar("/api/orden", {accion: accion, estacion: document.getElementById("destino").value,
+                        limite: parseInt(document.getElementById("limite").value)});
+}
+
+function alta() {
+  enviar("/api/alta", {estacion: document.getElementById("alta_id").value,
+                       ubicacion: document.getElementById("alta_ubicacion").value});
   document.getElementById("alta_id").value = "";
-  refrescar();
+}
+
+function revocar() {
+  const id = document.getElementById("revocar").value;
+  if (!id) { alert("No hay estaciones con una clave que revocar"); return; }
+  if (confirm("¿Revocar la clave de " + id + " y dejar la estación fuera de servicio?"))
+    enviar("/api/revocar", {estacion: id});
 }
 
 refrescar();
@@ -3684,8 +3739,13 @@ class PanelWeb(BaseHTTPRequestHandler):
                     "estado": e["estado"], "texto": TEXTO_ESTADO.get(e["estado"], e["estado"]),
                     "flow": e.get("flow"), "accum": e.get("accum"), "operator": e.get("operator")
                 } for e in sorted(estaciones.values(), key=lambda e: e["id"])]
+            try:
+                revocables = estaciones_con_clave()
+            except sqlite3.Error:
+                revocables = []
             datos = {"puerto": PORT, "kafka": productor is not None, "estaciones": lista,
-                     "ubicaciones": list(ZONAS_SECTORES), "log": list(historial_log)}
+                     "ubicaciones": list(ZONAS_SECTORES), "revocables": revocables,
+                     "log": list(historial_log)}
             self.responder_json(200, datos)
         elif path == "/api/v1/operarios":
             try:
@@ -3774,8 +3834,38 @@ class PanelWeb(BaseHTTPRequestHandler):
         else:
             self.error_json(404, "not_found", "Recurso no encontrado")
 
+    def autorizar_panel(self, ruta):
+        # Las acciones del panel web (órdenes, alta, revocación) exigen el token
+        # WM_PANEL_TOKEN: sin él, cualquiera con la URL pública podría bloquear todo.
+        token_configurado = os.environ.get("WM_PANEL_TOKEN")
+        if not token_configurado:
+            self.error_json(503, "panel_auth_unconfigured",
+                            "Configura WM_PANEL_TOKEN en la Central para usar los controles web")
+            return False
+        esquema, separador, token = self.headers.get("Authorization", "").partition(" ")
+        if (not separador or esquema.lower() != "bearer" or not token
+                or not hmac.compare_digest(token.encode(FORMAT), token_configurado.encode(FORMAT))):
+            auditar("PANEL_AUTHENTICATION", "FAILED", None, self.client_address,
+                    "Acción del panel web con token incorrecto",
+                    actor_type="OPERADOR_PANEL", details={"request_kind": ruta})
+            self.error_json(401, "unauthorized", "Token del panel incorrecto")
+            return False
+        return True
+
+    def auditar_panel(self, ruta, ok, descripcion, estacion=None):
+        auditar("PANEL_ACTION", "SUCCEEDED" if ok else "REJECTED", None, self.client_address,
+                descripcion, actor_type="OPERADOR_PANEL",
+                details={"request_kind": ruta, "station_id": estacion})
+
     def do_POST(self):
-        if self.path.split("?", 1)[0] == "/api/alta":
+        ruta = self.path.split("?", 1)[0]
+        if ruta not in ("/api/alta", "/api/orden", "/api/revocar"):
+            self.error_json(404, "not_found", "Recurso no encontrado")
+            return
+        if not self.autorizar_panel(ruta):
+            return
+        if ruta == "/api/alta":
+            datos = {}
             try:
                 datos = self.leer_json()
                 ok, motivo = dar_alta_estacion(str(datos["estacion"]), str(datos["ubicacion"]))
@@ -3783,10 +3873,19 @@ class PanelWeb(BaseHTTPRequestHandler):
                 ok, motivo = False, f"petición no válida: {e}"
             if not ok:
                 log(f"[ALTA] ERROR: {motivo}")
+            self.auditar_panel(ruta, ok, motivo or "Alta de estación desde el panel web",
+                               datos.get("estacion") if isinstance(datos, dict) else None)
             self.responder_json(200 if ok else 400, {"ok": ok, "error": motivo})
             return
-        if self.path.split("?", 1)[0] != "/api/orden":
-            self.error_json(404, "not_found", "Recurso no encontrado")
+        if ruta == "/api/revocar":
+            destino = None
+            try:
+                destino = str(self.leer_json()["estacion"])
+                ok, mensaje = revocar_clave_estacion(destino)
+            except (ValueError, KeyError, TypeError) as e:
+                ok, mensaje = False, f"petición no válida: {e}"
+            self.auditar_panel(ruta, ok, mensaje, destino)
+            self.responder_json(200 if ok else 400, {"ok": ok, "error": "" if ok else mensaje})
             return
         try:
             datos = self.leer_json()
@@ -3806,8 +3905,10 @@ class PanelWeb(BaseHTTPRequestHandler):
                 aplicar_orden(destino, orden_activar)
             else:
                 raise ValueError(f"acción desconocida {accion}")
+            self.auditar_panel(ruta, True, f"Orden {accion} desde el panel web", destino)
             self.responder_json(200, {"ok": True})
         except (ValueError, KeyError, TypeError) as e:
+            self.auditar_panel(ruta, False, f"Orden rechazada: {e}")
             self.responder_json(400, {"ok": False, "error": str(e)})
 
     def do_PUT(self):
