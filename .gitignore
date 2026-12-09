@@ -9,3 +9,9 @@ riego_*.json
 certs/
 credenciales_*.json
 registry_prueba.json
+
+# Windows / OneDrive
+desktop.ini
+# BD de pruebas y claves privadas sueltas
+*.db
+*.key

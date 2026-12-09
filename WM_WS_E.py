@@ -301,7 +301,7 @@ def conectar_kafka(bootstrap):
     escuchar_ordenes(bootstrap)
 
 
-def publicar_evento(mensaje, confirmar=False, message_id=None):
+def publicar_evento(mensaje, confirmar=False, message_id=None, identidad=None):
     # Publica un evento de riego para WM_Central (que se lo reenvía al operario).
     # Formatos:
     #   RIEGO_INICIO#id_ws#operario#limite_segundos
@@ -311,24 +311,28 @@ def publicar_evento(mensaje, confirmar=False, message_id=None):
     # La clave es el ID de la estación: así sus eventos van siempre en orden.
     # Con confirmar=True se espera a que el broker lo guarde (para el RIEGO_FIN,
     # que no se puede perder). Devuelve True si se ha publicado.
+    # identidad = (id_ws, clave, sesion) con la que empezó el riego: si el monitor se
+    # cae a mitad, el engine olvida la clave actual, pero el RIEGO_FIN se tiene que
+    # poder enviar igualmente con la de ese riego.
     if productor is None:
         print("[KAFKA] Sin conexión con el broker; evento pendiente")
         return False
-    if id_ws is None or clave_sesion is None or len(clave_sesion) != 32:
+    estacion, clave, sesion = identidad or (id_ws, clave_sesion, sesion_criptografica)
+    if estacion is None or clave is None or len(clave) != 32 or sesion is None:
         print("[KAFKA] Evento denegado: no hay una sesión criptográfica válida")
         return False
     try:
         sequence = wm_security.next_sequence(
-            wm_security.station_state_db_path(id_ws), id_ws,
-            sesion_criptografica, f"kafka:{TOPIC_EVENTOS}", "engine->central",
+            wm_security.station_state_db_path(estacion), estacion,
+            sesion, f"kafka:{TOPIC_EVENTOS}", "engine->central",
         )
         encrypted = wm_security.seal_message(
-            clave_sesion, id_ws, sesion_criptografica,
+            clave, estacion, sesion,
             f"kafka:{TOPIC_EVENTOS}", "engine->central", sequence,
             mensaje, message_id=message_id,
         )
         envio = productor.send(
-            TOPIC_EVENTOS, key=id_ws.encode(FORMAT), value=encrypted)
+            TOPIC_EVENTOS, key=estacion.encode(FORMAT), value=encrypted)
         if confirmar:
             envio.get(timeout=5)
     except Exception as e:
@@ -463,6 +467,8 @@ def iniciar_riego(operario, limite, order_message_id=None):
             "start_message_id": uuid.uuid4().hex,
             "end_message_id": uuid.uuid4().hex,
             "despertar": threading.Event(),
+            # ID, clave y sesión de este riego (ver publicar_evento)
+            "identidad": (id_ws, clave_sesion, sesion_criptografica),
         }
         # se crea el hilo del riego
         riego["hilo"] = threading.Thread(target=bucle_riego, args=(riego,), daemon=True)
@@ -471,7 +477,7 @@ def iniciar_riego(operario, limite, order_message_id=None):
     guardar_riego(riego, 0)
     publicar_evento(
         f"RIEGO_INICIO#{id_ws}#{operario}#{limite}",
-        message_id=riego["start_message_id"],
+        message_id=riego["start_message_id"], identidad=riego["identidad"],
     )
     riego["hilo"].start()
     return True, ""
@@ -490,6 +496,7 @@ def parar_riego(motivo):
 def bucle_riego(r): # Solo existe mientras se riega: mie el caudal cada segundo y decide cuándo parar
     # Cada segundo mide el caudal, acumula el volumen y comprueba si hay que parar
     global riego
+    estacion = r["identidad"][0]
     terminado = False
     while not terminado:
         r["despertar"].wait(1)
@@ -505,7 +512,8 @@ def bucle_riego(r): # Solo existe mientras se riega: mie el caudal cada segundo 
                 r["volumen"] += r["caudal"] / 60     # l/min durante 1 segundo
                 transcurrido = time.time() - r["inicio"]
                 print(f"[RIEGO] Caudal: {r['caudal']:.2f} l/min | Acumulado: {r['volumen']:.2f} l | {int(transcurrido)}/{r['limite']} s")
-                publicar_evento(f"TELEMETRIA#{id_ws}#{r['caudal']:.2f}#{r['volumen']:.2f}")
+                publicar_evento(f"TELEMETRIA#{estacion}#{r['caudal']:.2f}#{r['volumen']:.2f}",
+                                identidad=r["identidad"])
                 guardar_riego(r, int(transcurrido))
                 if transcurrido >= r["limite"]:
                     r["motivo_fin"] = FIN_TIEMPO
@@ -522,15 +530,16 @@ def bucle_riego(r): # Solo existe mientras se riega: mie el caudal cada segundo 
     # reenvía cuando el engine vuelva a arrancar
     guardar_riego(r, duracion)
     if publicar_evento(
-            f"RIEGO_FIN#{id_ws}#{r['operario']}#{r['volumen']:.2f}#{duracion}#{r['motivo_fin']}",
-            confirmar=True, message_id=r["end_message_id"]):
-        borrar_riego()
+            f"RIEGO_FIN#{estacion}#{r['operario']}#{r['volumen']:.2f}#{duracion}#{r['motivo_fin']}",
+            confirmar=True, message_id=r["end_message_id"], identidad=r["identidad"]):
+        borrar_riego(estacion)
 
 
 def guardar_riego(r, duracion):
-    # Lo regado hasta ahora, por si el engine se cae a mitad del riego
+    # Lo regado hasta ahora, por si el engine se cae a mitad del riego.
+    # El nombre sale del ID del riego, no de id_ws (que es None si el monitor se ha caído)
     try:
-        with open(FICHERO_RIEGO.format(id_ws), "w", encoding=FORMAT) as f:
+        with open(FICHERO_RIEGO.format(r["identidad"][0]), "w", encoding=FORMAT) as f:
             json.dump({
                 "operario": r["operario"],
                 "volumen": round(r["volumen"], 2),
@@ -543,28 +552,32 @@ def guardar_riego(r, duracion):
         print(f"[RIEGO] No se puede guardar el riego en disco: {e}")
 
 
-def borrar_riego():
+def borrar_riego(estacion):
     try:
-        os.remove(FICHERO_RIEGO.format(id_ws))
+        os.remove(FICHERO_RIEGO.format(estacion))
     except OSError:
         pass
 
 
 def recuperar_riego_pendiente():
     # Al arrancar: si hay un riego guardado es que el engine se cayó regando (o que
-    # no pudo enviar el RIEGO_FIN). Se envía ahora con lo que se llegó a regar.
+    # no pudo enviar el RIEGO_FIN). Se envía ahora con lo que se llegó a regar,
+    # con la clave de la sesión actual (la del riego ya no se conoce).
+    estacion = id_ws
+    if estacion is None:
+        return
     try:
-        with open(FICHERO_RIEGO.format(id_ws), encoding=FORMAT) as f:
+        with open(FICHERO_RIEGO.format(estacion), encoding=FORMAT) as f:
             r = json.load(f)
     except (OSError, ValueError):
         return
     print(f"\n[RIEGO] Riego interrumpido por una caída del engine: {r['volumen']:.2f} l en {r['duracion']} s. Se informa a la central")
     end_message_id = r.get("end_message_id") or uuid.uuid4().hex
     while not publicar_evento(
-            f"RIEGO_FIN#{id_ws}#{r['operario']}#{r['volumen']:.2f}#{r['duracion']}#{FIN_CAIDA_ENGINE}",
+            f"RIEGO_FIN#{estacion}#{r['operario']}#{r['volumen']:.2f}#{r['duracion']}#{FIN_CAIDA_ENGINE}",
             confirmar=True, message_id=end_message_id):
         time.sleep(REINTENTO_KAFKA)
-    borrar_riego()
+    borrar_riego(estacion)
 
 
 def atender_monitor(addr_monitor): # habla por sockets con WM_WS_M, recibe el ID y responde a cada HEALTH
