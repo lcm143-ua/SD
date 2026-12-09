@@ -271,16 +271,49 @@ def mark_message_seen(db_path, station_id, session_id, channel, direction,
         connection.close()
 
 
+# Si no se define la variable, se busca el fichero en certs/ (carpeta actual o la del
+# proyecto). servidor.* es el de la Central y el Registry (generar_certificado.py) y ws.* el
+# del canal Monitor<->Engine (generar_certificado.py --ws): así las WS no llevan la clave
+# privada de la Central.
+CARPETA_CERTS = "certs"
+TLS_POR_DEFECTO = {
+    "WM_CENTRAL_TLS_CERTFILE": "servidor.crt",
+    "WM_CENTRAL_TLS_KEYFILE": "servidor.key",
+    "WM_CENTRAL_TLS_CA": "servidor.crt",
+    "WM_REGISTRY_TLS_CA": "servidor.crt",
+    "WM_WS_TLS_CERTFILE": "ws.crt",
+    "WM_WS_TLS_KEYFILE": "ws.key",
+    "WM_WS_TLS_CLIENT_CA": "ws.crt",
+    "WM_WS_TLS_CA": "ws.crt",
+    "WM_WS_TLS_CLIENT_CERTFILE": "ws.crt",
+    "WM_WS_TLS_CLIENT_KEYFILE": "ws.key",
+}
+
+
+def tls_path(env_name):
+    configured = os.environ.get(env_name, "").strip()
+    if configured:
+        return configured
+    filename = TLS_POR_DEFECTO.get(env_name)
+    if not filename:
+        return ""
+    for base in (os.getcwd(), os.path.dirname(os.path.abspath(__file__))):
+        candidate = os.path.join(base, CARPETA_CERTS, filename)
+        if os.path.isfile(candidate):
+            return candidate
+    return ""
+
+
 def tls_server_context(cert_env, key_env, client_ca_env=None):
-    certfile = os.environ.get(cert_env, "").strip()
-    keyfile = os.environ.get(key_env, "").strip()
+    certfile = tls_path(cert_env)
+    keyfile = tls_path(key_env)
     if not certfile or not keyfile:
         raise RuntimeError(f"{cert_env} and {key_env} are required")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(certfile, keyfile)
     if client_ca_env is not None:
-        client_cafile = os.environ.get(client_ca_env, "").strip()
+        client_cafile = tls_path(client_ca_env)
         if not client_cafile:
             raise RuntimeError(f"{client_ca_env} is required")
         context.load_verify_locations(cafile=client_cafile)
@@ -289,7 +322,7 @@ def tls_server_context(cert_env, key_env, client_ca_env=None):
 
 
 def tls_client_context(ca_env, cert_env=None, key_env=None):
-    cafile = os.environ.get(ca_env, "").strip()
+    cafile = tls_path(ca_env)
     if not cafile:
         raise RuntimeError(f"{ca_env} is required")
     context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=cafile)
@@ -297,8 +330,8 @@ def tls_client_context(ca_env, cert_env=None, key_env=None):
     context.verify_mode = ssl.CERT_REQUIRED
     context.check_hostname = True
     if cert_env is not None or key_env is not None:
-        certfile = os.environ.get(cert_env or "", "").strip()
-        keyfile = os.environ.get(key_env or "", "").strip()
+        certfile = tls_path(cert_env or "")
+        keyfile = tls_path(key_env or "")
         if not certfile or not keyfile:
             raise RuntimeError("client certificate and private key are required")
         context.load_cert_chain(certfile, keyfile)

@@ -324,7 +324,14 @@ def verificacion_registry():
     # Registry en Railway: certificado público -> verificación normal (True).
     # Registry con certificado autofirmado: WM_REGISTRY_TLS_CA apunta a su .crt.
     # Nunca verify=False: cifraría, pero aceptaría el certificado de un atacante (MITM).
-    return os.environ.get("WM_REGISTRY_TLS_CA", "").strip() or True
+    configurada = os.environ.get("WM_REGISTRY_TLS_CA", "").strip()
+    if configurada:
+        return configurada
+    host = (urlsplit(url_registry).hostname or "").lower()
+    if host.endswith(".railway.app"):
+        return True
+    # Registry propio en el aula: por defecto, el certs/servidor.crt de generar_certificado.py
+    return wm_security.tls_path("WM_REGISTRY_TLS_CA") or True
 
 
 def peticion_registry(metodo, ruta, **kwargs):

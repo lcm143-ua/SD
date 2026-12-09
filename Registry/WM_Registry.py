@@ -32,6 +32,16 @@ UBICACIONES = ("Invernadero", "Cripta", "Bosque_Dioses", "Patio_Este",
 MAX_CUERPO = 4096
 
 
+def cert_por_defecto(nombre):
+    # certs/ en la carpeta actual, junto al script o en la raíz del proyecto (Registry/..)
+    carpeta = Path(__file__).resolve().parent
+    for base in (Path.cwd(), carpeta, carpeta.parent):
+        ruta = base / "certs" / nombre
+        if ruta.is_file():
+            return str(ruta)
+    return None
+
+
 class RegistryConfig:
     def __init__(self, host, port, https_enabled, certfile, keyfile):
         self.host = host
@@ -52,8 +62,9 @@ class RegistryConfig:
         if not 1 <= port <= 65535:
             raise ValueError("WM_REGISTRY_PORT debe estar entre 1 y 65535")
 
-        certfile = os.environ.get("WM_REGISTRY_CERTFILE")
-        keyfile = os.environ.get("WM_REGISTRY_KEYFILE")
+        # Sin variables, el certificado de generar_certificado.py (certs/servidor.*)
+        certfile = os.environ.get("WM_REGISTRY_CERTFILE") or cert_por_defecto("servidor.crt")
+        keyfile = os.environ.get("WM_REGISTRY_KEYFILE") or cert_por_defecto("servidor.key")
         # Por defecto HTTPS: el enunciado exige canal seguro con el Registry.
         # Solo se puede desactivar a propósito (WM_REGISTRY_HTTPS=false) cuando el TLS
         # lo pone otro delante, como el dominio https://... de Railway.
@@ -301,7 +312,14 @@ class RegistryRequestHandler(BaseHTTPRequestHandler):
         }})
 
     def ip_cliente(self):
-        return self.client_address[0] if self.client_address else None
+        ip = self.client_address[0] if self.client_address else None
+        # Detrás del proxy /registry de WM_Central (mismo contenedor, en Railway) la petición
+        # llega desde 127.0.0.1: solo en ese caso se usa la IP que reenvía la Central.
+        if ip in ("127.0.0.1", "::1"):
+            reenviada = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+            if reenviada and len(reenviada) <= 64:
+                return reenviada
+        return ip
 
     def station_id_from_path(self):
         # Devuelve el ID de /api/v1/estaciones/<id>, "" si no es válido o None si la ruta es otra

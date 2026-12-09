@@ -1,359 +1,327 @@
-# Guía de despliegue – WaterManagement
+# Guía de despliegue – WaterManagement (Release 2)
 
 Escenario de la corrección:
 
 | Dónde | Qué |
 |---|---|
-| Railway (cloud) | Kafka, WM_Central y su BD SQLite |
-| PC de laboratorio 1 | Varios WM_FO (Docker) |
+| Railway (cloud) | Kafka · WM_Central + WM_Registry (mismo servicio, misma BD) · WM_FO_Gateway · Front |
+| PC de laboratorio 1 | Varios WM_FO (Docker) y WM_W |
 | PC de laboratorio 2 | Varias WS: WM_WS_M + WM_WS_E (Docker) |
 
-## Comunicaciones
+Ubicaciones válidas: `Invernadero`, `Cripta`, `Bosque_Dioses`, `Patio_Este`, `Patio_Armas`,
+`Establos`, `Septo`. Operarios dados de alta: `FO_01`, `FO_02`, `FO_03`.
+
+## 0. Resumen de comunicaciones
 
 | De → A | Tecnología | Mensajes |
 |---|---|---|
-| WM_WS_E ↔ WM_WS_M | TLS + sockets `<STX><DATA><ETX><LRC>` y sobres AES-256-GCM | Identidad inicial `ID#id_ws#clave_base64#sesion#sesion_engine`, seguida de mensajes cifrados |
-| WM_WS_M → WM_Central | TLS + sockets `<STX><DATA><ETX><LRC>` y sobres AES-256-GCM tras autenticar | `REGISTER#id#ubicacion#credencial`; ACK inicial con la clave; después `ESTADO#id#estado`, `PING#id`, `FIN` cifrados |
-| WM_WS_E → WM_Central | Kafka `WM_eventos` (payload cifrado con AES-256-GCM) | `RIEGO_INICIO`, `TELEMETRIA`, `RIEGO_FIN`, `RECHAZADO` |
-| WM_Central → WM_WS_E | Kafka `WM_ordenes` (payload cifrado con AES-256-GCM) | `REGAR`, `BLOQUEAR`, `ACTIVAR` |
-| WM_FO → WM_FO_Gateway → WM_Central | HTTP al gateway; Kafka `WM_peticiones` para negocio | `SOLICITUD#op#ws#limite`, `LISTA#op` |
-| WM_Central → WM_FO | Kafka `WM_respuestas` | `RECIBIDA`, `AUTORIZADO`, `DENEGADO`, `INICIO`, `TELEMETRIA`, `RESUMEN`, `LISTA` (todos con `#op#ws#...`) |
+| WM_WS_M → WM_Registry | HTTPS (API REST) | `POST /api/v1/estaciones` alta → credencial · `DELETE /api/v1/estaciones/<id>` baja con `Authorization: Bearer <credencial>` |
+| WM_WS_M → WM_Central | TLS + sockets `<STX><DATA><ETX><LRC>`; tras autenticar, sobres AES-256-GCM | `REGISTER#id#ubicacion#credencial` (o `RENOVAR#...` para pedir clave nueva) → `ACK#REGISTER_OK#id#clave#sesion`; después `ESTADO`, `PING`, `FIN` cifrados |
+| WM_WS_E ↔ WM_WS_M | TLS mutuo + sockets; sobres AES-256-GCM | `ID#id#clave#sesion#sesion.N` (o `SIN_CLAVE` si la WS no está autenticada o su clave fue revocada), luego `CENTRAL#OK/KO`, `HEALTH` |
+| WM_WS_E → WM_Central | Kafka `WM_eventos` (valor cifrado AES-256-GCM) | `RIEGO_INICIO`, `TELEMETRIA`, `RIEGO_FIN`, `RECHAZADO` |
+| WM_Central → WM_WS_E | Kafka `WM_ordenes` (valor cifrado AES-256-GCM) | `REGAR`, `BLOQUEAR`, `ACTIVAR` |
+| WM_FO → WM_FO_Gateway → WM_Central | HTTP al gateway; Kafka `WM_peticiones` con atestación HMAC | `SOLICITUD#op#ws#limite`, `LISTA#op` |
+| WM_Central → WM_FO | Kafka `WM_respuestas` | `RECIBIDA`, `AUTORIZADO`, `DENEGADO`, `INICIO`, `TELEMETRIA`, `RESUMEN`, `LISTA` |
+| WM_W → API_Central | HTTPS REST con `Authorization: Bearer <WM_API_SERVICE_TOKEN>` | `PUT /api/clima/<id>` (clima cada 4 s), `DELETE /api/clima/<id>` |
+| Front → API_Central | HTTP(S) REST, solo lectura | `GET /api/v1/estaciones`, `operarios`, `clima`, `riegos/activos`, `eventos` |
 
-Cada mensaje de Kafka lleva como clave el ID de la estación o del operario; cada
-engine y cada FO lee el topic completo y se queda solo con los mensajes que llevan su ID.
-El gateway conserva sin cambios el valor y la clave Kafka de las peticiones FO; añade
-una cabecera de atestación HMAC que Central valida antes de procesarlas.
+El broker Kafka usa PLAINTEXT: lo que protege `WM_eventos` y `WM_ordenes` es el cifrado
+de la aplicación (el broker sí ve topics, IDs y tamaños). `WM_peticiones` y `WM_respuestas`
+no van cifrados.
 
-## Cifrado de canales WS (Fase 15)
+## 1. Secretos y certificados (se generan una vez)
 
-La autenticación inicial Central↔Monitor y la entrega de la clave usan TLS. El canal
-Monitor↔Engine también usa TLS. Tras autenticar, los mensajes operativos de ambos canales
-de socket se protegen adicionalmente con AES-256-GCM. El sobre AEAD versionado vincula
-estación, sesión, canal, dirección y secuencia; los contadores/replay IDs se conservan en
-SQLite para rechazar mensajes repetidos. TLS verifica el nombre del servidor: el SAN del
-certificado debe coincidir con `WM_CENTRAL_TLS_SERVER_NAME` o
-`WM_WS_TLS_SERVER_NAME` (si no se configura, se usa el host de conexión).
+### 1.1 Tokens y claves
 
-Central necesita:
+Para cada uno, generar un valor con:
 
-| Variable | Uso |
-|---|---|
-| `WM_CENTRAL_TLS_CERTFILE` | Certificado TLS de Central |
-| `WM_CENTRAL_TLS_KEYFILE` | Clave privada de ese certificado |
+```
+py -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode('ascii'))"
+```
 
-Cada Monitor debe confiar en la CA que firmó el certificado de Central mediante
-`WM_CENTRAL_TLS_CA`. El Monitor también sirve el canal TLS local: configura
-`WM_WS_TLS_CERTFILE` y `WM_WS_TLS_KEYFILE`; el Engine debe confiar en su CA mediante
-`WM_WS_TLS_CA`. El canal local usa TLS mutuo: el Monitor exige el certificado cliente del
-Engine y lo valida con `WM_WS_TLS_CLIENT_CA`; el Engine carga su certificado y clave privada
-desde `WM_WS_TLS_CLIENT_CERTFILE` y `WM_WS_TLS_CLIENT_KEYFILE`. Usa una CA/identidad de
-cliente específica por estación para que otra WS no pueda conectarse y obtener esta clave.
-Las aplicaciones fallan cerradas si faltan certificados o CA; no hay fallback a sockets en
-claro. Protege las claves privadas de los certificados como secretos de despliegue y no las
-incluyas en Git.
-
-`WM_WS_STATE_DB` puede fijar la ruta del SQLite local que conserva contadores y deduplicación.
-Debe estar en almacenamiento persistente para que una reconexión no reinicie los contadores
-de secuencia. Monitor y Engine de una WS pueden compartir el volumen de esa estación; no
-compartas sus ficheros de estado con otros tenants. Central crea sus tablas criptográficas
-en la misma base configurada por `WM_DB`, que también debe ser persistente.
-
-## Auditoría estructurada (Fase 17)
-
-Central conserva cada evento como una fila independiente en `auditoria` de la base `WM_DB`;
-el campo `Detalle` contiene el evento JSON estructurado. `WM_DB` debe apuntar al almacenamiento
-persistente ya usado por Central. La IP de una WS procede del peer de su conexión TCP. Las
-peticiones FO pasan por `WM_FO_Gateway`: este obtiene el peer TCP directamente o, únicamente
-si el peer pertenece a un CIDR de proxy configurado como confiable, obtiene la dirección de
-la cabecera reenviada. Nunca usa una IP incluida en el cuerpo FO. Si el proxy no se puede
-verificar, firma la petición con IP nula y Central la registra como no disponible.
-
-La cabecera HMAC cubre topic, key, value, timestamp, nonce e IP observada. Central comprueba
-la firma, la antigüedad y el uso único del nonce mediante `wm_fo_gateway_nonces` en `WM_DB`;
-rechaza y audita las peticiones Kafka sin una atestación válida o con nonce repetido. No se
-registran la clave HMAC ni el contenido de la cabecera. La key Kafka y los valores de negocio
-se mantienen: `WM_peticiones` y `WM_respuestas` conservan sus topics y formatos.
-
-En Railway, no se debe asumir que `X-Real-IP` identifica al FO solo porque exista. El gateway
-debe arrancar con `WM_FO_GATEWAY_PROXY_MODE=trusted` y
-`WM_FO_GATEWAY_TRUSTED_PROXY_CIDRS` solo puede contener rangos confirmados por Railway y
-validados mediante una petición de prueba que incluya headers falsificados. Hasta completar
-esa verificación, el gateway acepta la petición pero firma `source_ip: null`; no atribuye la
-IP del proxy como si fuera la del operario. La dirección que se pueda verificar en Internet
-es la IP pública observada (posiblemente la salida NAT), no la IP privada del PC.
-
-## API_Central (Fase 18)
-
-El servidor HTTP del panel expone también la API para consumidores de servicio:
-
-| Método | Ruta | Función |
+| Variable | Dónde se define | Para qué |
 |---|---|---|
-| `GET` | `/api/v1/operarios` | Lista operarios; `estado` será `UNKNOWN` y `conectado` `null` mientras FO no envíe heartbeats |
-| `GET` | `/api/v1/estaciones` | Consulta estados operativos, estado Registry y alerta climática |
-| `GET` | `/api/v1/riegos/activos` | Lista riegos cuyo campo `Fin` aún es `NULL` |
-| `PUT` | `/api/v1/estaciones/{id}/alerta-climatica` | Crea o actualiza una alerta. JSON: `{"descripcion":"...","severidad":"WARNING"}` |
-| `DELETE` | `/api/v1/estaciones/{id}/alerta-climatica` | Cancela la alerta de una estación |
+| `WM_KEY_ENCRYPTION_KEY` | Central | Clave maestra que cifra en la BD las claves de las WS. **No cambiarla nunca**: con otra, las claves guardadas no se pueden leer |
+| `WM_FO_GATEWAY_HMAC_KEY` | Central y Gateway (el mismo valor) | Firma de las peticiones de los FO |
+| `WM_API_SERVICE_TOKEN` | Central y WM_W (el mismo valor) | Escrituras de WM_W en la API_Central (clima y alertas) |
+| `WM_PANEL_TOKEN` | Central | Acciones del panel web: alta de estaciones, órdenes y revocar clave. Se pide en el navegador al pulsar el botón |
+| `WM_REGISTRY_ADMIN_TOKEN` | Central (lo lee el Registry embebido) | Opcional: baja de una WS desde fuera sin su credencial (administración) |
 
-Las rutas de consulta no requieren token. Las escrituras requieren
-`Authorization: Bearer <WM_API_SERVICE_TOKEN>`; configura `WM_API_SERVICE_TOKEN` como
-secreto en el servicio de Central y comparte el valor únicamente con WM_W. Si la variable
-no está configurada, las escrituras fallan cerradas con HTTP 503; un token ausente o
-incorrecto devuelve HTTP 401. No se habilita CORS porque WM_W es un consumidor servidor a
-servidor, no un navegador.
+Ninguno va al repositorio. Sin `WM_API_SERVICE_TOKEN` / `WM_PANEL_TOKEN` las escrituras
+correspondientes responden 503 (fallan cerradas); con un token incorrecto, 401 auditado.
 
-La API no mantiene presencia ficticia de FO: hasta incorporar heartbeats, el estado del
-operario se expresa explícitamente como desconocido. Una alerta climática no modifica el
-bloqueo manual. Si hay un riego en curso o una orden de riego pendiente, Central aplaza el
-bloqueo hasta que ese riego termine o la estación rechace la orden. Al cancelar, Central
-solo reactiva una estación que hubiera bloqueado por esa alerta y que no esté bloqueada
-manualmente.
+### 1.2 Certificados TLS
 
-Los valores de `WM_eventos` y `WM_ordenes` se cifran en la aplicación. **El broker Kafka
-sigue usando PLAINTEXT en `ParteKafka/compose.yml`: esto no es TLS de Kafka.** El broker y
-la red aún pueden observar topics, claves de enrutamiento (IDs), tamaños y metadatos de
-mensajes. Los topics `WM_peticiones` y `WM_respuestas` de FO no forman parte del canal WS
-cifrado y continúan sin cifrar.
+```
+python generar_certificado.py NOMBRE_O_IP_DE_LA_CENTRAL     # certs/servidor.crt + servidor.key
+python generar_certificado.py --ws                          # certs/ws.crt + ws.key
+```
 
-## Revocación de claves (Fase 14)
+- `servidor.*`: TLS del socket de la Central y HTTPS del Registry cuando no está en Railway.
+  El `.key` se queda en la máquina de la Central. El `.crt` se copia a los PCs de las WS.
+- `ws.*`: TLS mutuo Monitor ↔ Engine. Se copia solo al PC de las WS, así las estaciones
+  no llevan la clave privada de la Central.
+- Ambos incluyen siempre `localhost` y `127.0.0.1`. El Monitor comprueba que el nombre al que
+  se conecta está en el certificado: hay que pasar como argumento el nombre o IP real de la
+  Central (p. ej. `xxxxx.proxy.rlwy.net` en Railway o `IP_A` en el aula) **o** definir en los
+  Monitores `WM_CENTRAL_TLS_SERVER_NAME=localhost`. La confianza sigue anclada al
+  `servidor.crt` concreto, por lo que no se pierde seguridad.
 
-En el panel de WM_Central, selecciona una estación registrada con clave en
-**Revocar clave** y confirma la operación. Central elimina su fila de `station_keys`,
-la deja en `STOPPED` e invalida su sesión TCP activa; conserva `CredentialHash`,
-`RegistryStatus` y el historial de riegos. La próxima autenticación correcta genera
-y almacena una nueva clave cifrada en reposo.
+**Rutas por defecto.** Si no se definen las variables `WM_*_TLS_*`, cada programa busca los
+ficheros en `certs/` (de la carpeta actual o la del proyecto):
 
-WM_WS_M conserva la credencial original en `WM_WS_CREDENTIAL`. Después de la revocación,
-la conexión con Central se reautentica y la clave vigente se entrega al Engine al abrir
-de nuevo el canal local. También se puede solicitar manualmente desde el menú de texto
-con `A` (o `REAUTH`). Para arrancar el Monitor sin la variable configurada, completa
-primero el alta existente en WM_Registry y configura la credencial que devuelve. El
-Registry actual no reemite credenciales para un ID ya existente.
+| Programa | Usa por defecto | Variable para cambiarlo |
+|---|---|---|
+| WM_Central | `certs/servidor.crt`, `certs/servidor.key` | `WM_CENTRAL_TLS_CERTFILE`, `WM_CENTRAL_TLS_KEYFILE` |
+| WM_Registry | `certs/servidor.crt`, `certs/servidor.key` | `WM_REGISTRY_CERTFILE`, `WM_REGISTRY_KEYFILE` |
+| WM_WS_M → Central | confía en `certs/servidor.crt` | `WM_CENTRAL_TLS_CA`, `WM_CENTRAL_TLS_SERVER_NAME` |
+| WM_WS_M → Registry | Railway (`*.railway.app`): CA públicas · otro: `certs/servidor.crt` | `WM_REGISTRY_TLS_CA` |
+| WM_WS_M ← Engine | `certs/ws.crt`, `certs/ws.key`; exige cert de cliente firmado por `ws.crt` | `WM_WS_TLS_CERTFILE`, `WM_WS_TLS_KEYFILE`, `WM_WS_TLS_CLIENT_CA` |
+| WM_WS_E → Monitor | confía en `certs/ws.crt` y se presenta con `ws.crt`/`ws.key` | `WM_WS_TLS_CA`, `WM_WS_TLS_CLIENT_CERTFILE`, `WM_WS_TLS_CLIENT_KEYFILE`, `WM_WS_TLS_SERVER_NAME` |
 
-## 1. Railway
+Si falta un certificado, el programa no arranca: nunca se cae a sockets en claro.
+
+## 2. Railway
 
 Todo en el mismo proyecto de Railway.
 
-### 1.1 Kafka
+### 2.1 Kafka
 1. **+ New → Template → Kafka** (apache/kafka, KRaft) → Deploy.
 2. Servicio Kafka → **Settings → Networking → TCP Proxy** → puerto `9092`.
-   Apuntar el host y puerto: `KAFKA_HOST` = `xxxxx.proxy.rlwy.net`, `KAFKA_PORT` = `NNNNN`.
+   Apuntar `KAFKA_HOST` = `xxxxx.proxy.rlwy.net` y `KAFKA_PORT` = `NNNNN`.
 3. En **Variables**, comprobar que `KAFKA_ADVERTISED_LISTENERS` anuncia ese host:puerto público
-   (si anuncia `*.railway.internal`, los clientes de fuera conectan pero luego dan timeout).
-4. Prueba desde el PC: `python test_kafka.py KAFKA_HOST:KAFKA_PORT` (repo railway-hello-world).
+   (si anuncia `*.railway.internal`, los clientes de fuera conectan y luego dan timeout).
+4. Prueba desde el PC: `python ParteKafka/prueba_kafka.py KAFKA_HOST KAFKA_PORT`.
 
-### 1.2 WM_Central
+### 2.2 WM_Central + WM_Registry
+Railway solo da un dominio HTTPS por servicio y un volumen no se puede compartir entre
+servicios, pero Central y Registry tienen que usar la **misma BD**. Por eso van en el mismo
+contenedor (`Dockerfile` de la raíz + `start_cloud.sh`):
+
+- El Registry escucha solo en `127.0.0.1:8443`, dentro del contenedor.
+- El panel web de la Central le reenvía todo lo que llega a `/registry/...`. Desde fuera,
+  la URL del Registry es **`https://<dominio-de-la-central>/registry`** y el HTTPS lo pone
+  el dominio de Railway (certificado público válido).
+
+Pasos:
+
 1. **+ New → GitHub Repo →** este repositorio. Railway usa el `Dockerfile` de la raíz.
-   En **Settings → Source** elegir la rama que se despliega (main).
-2. **Variables** del servicio:
+   En **Settings → Source**, elegir la rama que se despliega.
+2. Certificado de la Central en variables (Railway no monta ficheros). Con el TCP Proxy del
+   paso 4 ya creado, generar el certificado con ese nombre y pasarlo a Base64:
+   ```
+   python generar_certificado.py xxxxx.proxy.rlwy.net
+   [Convert]::ToBase64String([IO.File]::ReadAllBytes("certs\servidor.crt"))
+   [Convert]::ToBase64String([IO.File]::ReadAllBytes("certs\servidor.key"))
+   ```
+   `start_cloud.sh` los escribe en `certs/` al arrancar el contenedor.
+3. **Variables** del servicio:
 
    | Variable | Valor |
    |---|---|
-   | `KAFKA_HOST` | host del TCP Proxy de Kafka |
-   | `KAFKA_PORT` | puerto del TCP Proxy de Kafka |
+   | `KAFKA_HOST` / `KAFKA_PORT` | TCP Proxy de Kafka |
    | `PUERTO_SOCKETS` | `5050` |
-   | `WM_DB` | `/data/database.db` |
-   | `WM_KEY_ENCRYPTION_KEY` | Clave maestra de 32 bytes codificada en Base64 URL-safe |
-   | `WM_FO_GATEWAY_HMAC_KEY` | Mismo secreto Base64 URL-safe de 32 bytes que el gateway |
-   | `WM_API_SERVICE_TOKEN` | Token aleatorio compartido únicamente con consumidores de escritura, como WM_W |
-   | `WM_CENTRAL_TLS_CERTFILE` | Ruta montada del certificado TLS de Central |
-   | `WM_CENTRAL_TLS_KEYFILE` | Ruta montada de la clave privada TLS de Central |
+   | `WM_DB` | `/data/database.db` (la usan Central y Registry) |
+   | `WM_CENTRAL_TLS_CERT_PEM` | Base64 (o PEM) de `certs/servidor.crt` |
+   | `WM_CENTRAL_TLS_KEY_PEM` | Base64 (o PEM) de `certs/servidor.key` |
+   | `WM_KEY_ENCRYPTION_KEY` | ver 1.1 |
+   | `WM_FO_GATEWAY_HMAC_KEY` | ver 1.1 (igual que el Gateway) |
+   | `WM_API_SERVICE_TOKEN` | ver 1.1 (igual que WM_W) |
+   | `WM_PANEL_TOKEN` | ver 1.1 |
+   | `WM_REGISTRY_ADMIN_TOKEN` | opcional, ver 1.1 |
 
-`WM_KEY_ENCRYPTION_KEY` debe generarse una sola vez y guardarse como secreto del servicio
-Central (no en el repositorio). Para generar un valor:
+   El `Dockerfile` ya fija `WM_GUI=0`, `WM_REGISTRY_HOST=127.0.0.1`,
+   `WM_REGISTRY_PORT=8443`, `WM_REGISTRY_HTTPS=false` y
+   `WM_REGISTRY_INTERNAL_URL=http://127.0.0.1:8443`. No hay que tocarlos.
+4. **Volumen**, para que la BD sobreviva a los despliegues: **Attach Volume** → mount path `/data`.
+5. **Settings → Networking**:
+   - **TCP Proxy** → puerto `5050`: `CENTRAL_HOST:CENTRAL_PORT` para los Monitores.
+   - **Generate Domain** → puerto `8080`: panel web, API_Central y `/registry`.
+6. En los logs deben salir `WM_Registry escuchando en http (TLS externo)://127.0.0.1:8443`,
+   `[PANEL] Panel web en ...` y `[KAFKA] Conectado al broker ...`.
+   Comprobación: `https://<dominio-de-la-central>/registry/health` → `{"status": "ok", ...}`.
 
-```
-py -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode('ascii'))"
-```
+Cada `git push` a la rama configurada vuelve a desplegar (CI/CD).
 
-La Central usa esta clave maestra para cifrar en SQLite las claves individuales de las
-estaciones. Conserva el mismo valor en reinicios y despliegues: cambiarlo o perderlo impide
-recuperar las claves ya almacenadas. La tabla `station_keys` se crea automáticamente sin
-alterar las filas existentes de `estaciones`.
-
-El certificado y la clave privada TLS se deben proporcionar desde el mecanismo de secretos
-del despliegue y montar en las rutas indicadas por las dos variables `WM_CENTRAL_TLS_*`.
-El certificado debe incluir el SAN correspondiente al nombre que usarán los Monitores.
-
-3. **Volumen** para que la BD sobreviva a los despliegues: clic derecho en el servicio
-   (o Settings) → **Attach Volume** → mount path `/data`.
-4. **Settings → Networking**:
-   - **TCP Proxy** → puerto `5050`. Es la dirección que usarán los monitores: `CENTRAL_HOST:CENTRAL_PORT`.
-   - **Generate Domain** → puerto `8080` (o el que salga en el log `[PANEL] Panel web en ...`).
-     Es la URL del panel web de la central.
-5. En los logs del despliegue debe aparecer `[KAFKA] Conectado al broker ...`.
-
-Cada `git push` a la rama configurada vuelve a desplegar la central (CI/CD).
-
-### 1.3 WM_FO_Gateway
-1. Crear otro servicio Railway desde el mismo repositorio y configurar el Dockerfile
-   `Dockerfile.gateway`; generar un dominio público para el puerto que Railway indique
-   mediante `PORT` (localmente el gateway usa `8081` por defecto).
-2. Configurar estas variables:
+### 2.3 WM_FO_Gateway
+1. Otro servicio desde el mismo repositorio con la variable
+   `RAILWAY_DOCKERFILE_PATH=Dockerfile.gateway`. **Generate Domain** al puerto que indica `PORT`.
+2. Variables:
 
    | Variable | Valor |
    |---|---|
-   | `KAFKA_HOST` | Host TCP Proxy del broker |
-   | `KAFKA_PORT` | Puerto TCP Proxy del broker |
-   | `PORT` | Puerto HTTP asignado por Railway |
-   | `WM_FO_GATEWAY_HMAC_KEY` | El mismo secreto Base64 URL-safe de 32 bytes en gateway y Central |
+   | `KAFKA_HOST` / `KAFKA_PORT` | TCP Proxy de Kafka |
+   | `WM_FO_GATEWAY_HMAC_KEY` | el mismo que en la Central |
    | `WM_FO_GATEWAY_PROXY_MODE` | `trusted` |
-   | `WM_FO_GATEWAY_TRUSTED_PROXY_CIDRS` | CIDR de proxy solo después de confirmarlo y probarlo; vacío significa IP no disponible |
+   | `WM_FO_GATEWAY_TRUSTED_PROXY_CIDRS` | vacío salvo que se hayan verificado los rangos del proxy de Railway |
 
-Genera el secreto una sola vez y cópialo como secreto en ambos servicios, sin incluirlo en
-el repositorio:
+   Con la lista vacía, el gateway funciona pero firma la IP del FO como no disponible. No
+   se usa `direct` en Railway: el peer TCP sería el proxy, no el operario.
 
-```
-py -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode('ascii'))"
-```
+### 2.4 Front
+1. Otro servicio desde el mismo repositorio con `RAILWAY_DOCKERFILE_PATH=Dockerfile.front`.
+2. Variable `API_CENTRAL_URL=https://<dominio-de-la-central>`. **Generate Domain** al puerto
+   de `PORT`.
+3. El Front solo hace GET a la API_Central (estaciones, operarios, clima, riegos activos y
+   eventos). No tiene tokens ni puede modificar nada. Se refresca cada 2 s.
 
-En Central, define también `WM_FO_GATEWAY_HMAC_KEY` con el mismo valor. No declares
-`WM_FO_GATEWAY_PROXY_MODE=direct` en Railway: si el servicio está detrás de un proxy y no se
-ha verificado su dirección, el peer local del gateway no es prueba de la IP del FO. Antes de
-considerar cubierta la IP FO, prueba el dominio Railway enviando `X-Real-IP` y
-`X-Forwarded-For` falsos, observa qué peer/header llega a la aplicación y confirma con Railway
-qué rangos de proxy deben confiarse. Mientras esa prueba esté pendiente, la funcionalidad
-Kafka continúa pero los eventos FO mostrarán la IP como no disponible.
+## 3. WM_W (Weather Control Office)
 
-## 2. Laboratorio (Docker)
-
-En cada PC, desde la carpeta del repositorio:
+En cualquier PC con Internet:
 
 ```
-docker build -f Dockerfile.ws -t wm-ws .     # PC de las estaciones
-docker build -f Dockerfile.fo -t wm-fo .     # PC de los operarios
+$env:OPENWEATHER_KEY = "<api key de OpenWeather>"
+$env:WM_API_SERVICE_TOKEN = "<el mismo que en la Central>"
+python WM_W.py https://<dominio-de-la-central>
 ```
 
-En el PC que ejecuta Kafka, arranca además el gateway (Docker o Python). Para Docker:
+`ciudades.json` asocia cada WS a una ciudad y se puede editar en caliente. Si hay helada
+(menos de 0 °C) o precipitación (lluvia, nieve, tormenta), la Central bloquea la WS
+(`ALERTA_CLIMA`) hasta que el clima vuelva a ser normal. Ver el contrato completo en el `README.md`.
+
+## 4. Estaciones (WM_WS_M + WM_WS_E)
 
 ```
-$env:WM_FO_GATEWAY_HMAC_KEY = "<secreto Base64 URL-safe compartido con Central>"
-$env:WM_FO_GATEWAY_PROXY_MODE = "direct"
-docker compose -f ParteKafka/compose.yml --profile fo-gateway up -d --build
+python WM_WS_M.py <puerto_engine> <ip_central> <puerto_central> <url_registry> <id_ws> <ubicacion>
+python WM_WS_E.py <ip_kafka> <puerto_kafka> <ip_monitor> <puerto_monitor>
 ```
 
-Expón el puerto `8081` del PC del gateway. Si el gateway está desplegado en Railway, configura
-en cada FO `WM_FO_GATEWAY_URL=https://<dominio-del-gateway>`; para la prueba local, usa
-`WM_FO_GATEWAY_URL=http://IP_GATEWAY:8081`. Si existe un proxy entre FO y gateway, configura
-`WM_FO_GATEWAY_PROXY_MODE=trusted` y sus CIDR verificados; de lo contrario usa `direct`.
-El mismo `WM_FO_GATEWAY_HMAC_KEY` debe estar definido en Central. No uses `direct` para
-atribuir la IP de un FO si el gateway recibe conexiones desde un proxy.
+Menú del Monitor:
 
-### 2.1 Estaciones (PC 2)
+| Opción | Acción |
+|---|---|
+| `1` | Alta en el Registry. La credencial se guarda en `credenciales_<id>.json` (o se toma de `WM_WS_CREDENTIAL`) y la WS se autentica sola en la Central |
+| `2` | Baja en el Registry (con su credencial). Corta la conexión con la Central |
+| `3` | Autenticarse de nuevo pidiendo **clave nueva** (`RENOVAR`). Es lo que se hace tras una revocación |
+| `4` | Ver estado: Registry, Central, huella de la clave (nunca la clave) y estado de la WS |
+| `5` | Enviar un comando a la Central |
+| `0` | Salir |
 
-Al arrancar WM_WS_M, si no está definida `WM_WS_CREDENTIAL`, el Monitor ofrece la opción
-`R` para solicitar el alta mediante `POST /api/v1/estaciones` en WM_Registry. Configura
-`WM_REGISTRY_URL` con la URL base accesible desde el PC de la estación, por ejemplo
-`https://<dominio-registry>`; solo se permite HTTP para direcciones de loopback de
-desarrollo. La credencial de la respuesta se conserva únicamente en memoria y no se
-escribe en logs. Para una estación que ya tiene su credencial provisionada, configura
-`WM_WS_CREDENTIAL` como secreto del despliegue. Registry no vuelve a entregar la credencial
-de un ID ya registrado; la persistencia segura de la credencial obtenida durante el alta
-inicial queda pendiente.
+Menú del Engine: `R <segundos>` riego manual, `P` parar, `K` provocar fuga, `O` resolver fuga, `FIN`.
+Mientras el Monitor no tiene clave, el Engine avisa `[SEGURIDAD] ... FUERA DE SERVICIO` y no riega.
 
-Monitor y engine van en contenedores distintos dentro de una red de Docker, para que el
-engine encuentre al monitor por su nombre. Un terminal por contenedor:
+**Revocación.** En el panel web de la Central, en **Revocar clave**, se elige la estación
+(pide `WM_PANEL_TOKEN`). La Central borra su clave, la deja `STOPPED` y corta su sesión. El
+Monitor muestra `[SEGURIDAD] La Central ha REVOCADO la clave` y no vuelve a entrar solo. Con
+la opción `3` pide una clave nueva y la WS vuelve a funcionar.
+
+### 4.1 Con Docker (laboratorio, Central en Railway)
+
+Copiar al PC la carpeta `certs/` con `servidor.crt`, `ws.crt` y `ws.key` (**sin** `servidor.key`).
+Monitor y Engine van en contenedores distintos de una misma red. El Engine se conecta al
+Monitor por su nombre de contenedor, así que se le indica `WM_WS_TLS_SERVER_NAME=localhost`
+(nombre incluido en `ws.crt`):
 
 ```
+docker build -f Dockerfile.ws -t wm-ws .
 docker network create wm
-docker volume create ws01-state
-docker volume create ws02-state
 
-# WS_01
-docker run -it --rm --network wm --mount source=ws01-state,target=/data --mount type=bind,source=HOST_CERTS,target=/certs,readonly -e WM_WS_STATE_DB=/data/ws_state.db -e WM_CENTRAL_TLS_CA=/certs/central-ca.pem -e WM_WS_TLS_CERTFILE=/certs/ws01-monitor.pem -e WM_WS_TLS_KEYFILE=/certs/ws01-monitor.key -e WM_WS_TLS_CLIENT_CA=/certs/ws01-engine-ca.pem --name ws01-m wm-ws python WM_WS_M.py 8000 CENTRAL_HOST CENTRAL_PORT WS_01 Bosque_Dioses
-docker run -it --rm --network wm --mount source=ws01-state,target=/data --mount type=bind,source=HOST_CERTS,target=/certs,readonly -e WM_WS_STATE_DB=/data/ws_state.db -e WM_WS_TLS_CA=/certs/ws01-monitor-ca.pem -e WM_WS_TLS_CLIENT_CERTFILE=/certs/ws01-engine.pem -e WM_WS_TLS_CLIENT_KEYFILE=/certs/ws01-engine.key --name ws01-e wm-ws python WM_WS_E.py KAFKA_HOST KAFKA_PORT ws01-m 8000
-
-# WS_02
-docker run -it --rm --network wm --mount source=ws02-state,target=/data --mount type=bind,source=HOST_CERTS,target=/certs,readonly -e WM_WS_STATE_DB=/data/ws_state.db -e WM_CENTRAL_TLS_CA=/certs/central-ca.pem -e WM_WS_TLS_CERTFILE=/certs/ws02-monitor.pem -e WM_WS_TLS_KEYFILE=/certs/ws02-monitor.key -e WM_WS_TLS_CLIENT_CA=/certs/ws02-engine-ca.pem --name ws02-m wm-ws python WM_WS_M.py 8000 CENTRAL_HOST CENTRAL_PORT WS_02 Patio_Armas
-docker run -it --rm --network wm --mount source=ws02-state,target=/data --mount type=bind,source=HOST_CERTS,target=/certs,readonly -e WM_WS_STATE_DB=/data/ws_state.db -e WM_WS_TLS_CA=/certs/ws02-monitor-ca.pem -e WM_WS_TLS_CLIENT_CERTFILE=/certs/ws02-engine.pem -e WM_WS_TLS_CLIENT_KEYFILE=/certs/ws02-engine.key --name ws02-e wm-ws python WM_WS_E.py KAFKA_HOST KAFKA_PORT ws02-m 8000
+docker run -it --rm --network wm -v "${PWD}/certs:/app/certs:ro" -v ws01:/data -e WM_WS_STATE_DIR=/data --name ws01-m wm-ws python WM_WS_M.py 8000 CENTRAL_HOST CENTRAL_PORT https://<dominio-de-la-central>/registry WS_01 Bosque_Dioses
+docker run -it --rm --network wm -v "${PWD}/certs:/app/certs:ro" -v ws01:/data -e WM_WS_STATE_DIR=/data -e WM_WS_TLS_SERVER_NAME=localhost --name ws01-e wm-ws python WM_WS_E.py KAFKA_HOST KAFKA_PORT ws01-m 8000
 ```
 
-`HOST_CERTS` representa el directorio del host con certificados y CA apropiados; sustituye
-ese marcador por una ruta real. Cada pareja Monitor/Engine comparte solo el volumen de
-estado de su WS. En despliegues fuera de Docker, define las mismas variables con rutas
-locales persistentes y rutas de certificados existentes.
+Para WS_02, lo mismo con `ws02`, `ws02-m`, `ws02-e` y otra ubicación. El volumen `/data`
+guarda los contadores anti-repetición de la WS. La credencial del alta queda en el
+contenedor del Monitor (`credenciales_WS_01.json`). Para conservarla entre ejecuciones con
+`--rm`, se le puede pasar con `-e WM_WS_CREDENTIAL=...`.
 
-Ubicaciones válidas: `Invernadero`, `Cripta`, `Bosque_Dioses`, `Patio_Este`, `Patio_Armas`, `Establos`, `Septo`.
+Si el certificado de la Central no se generó con el nombre del TCP Proxy, añadir al Monitor
+`-e WM_CENTRAL_TLS_SERVER_NAME=localhost`.
 
-Menú del engine: `R <segundos>` riego manual, `P` parar, `K` provocar fuga, `O` resolver fuga, `FIN`.
-
-### 2.2 Operarios (PC 1)
+### 4.2 Operarios
 ```
-docker run -it --rm -e WM_FO_GATEWAY_URL=http://IP_GATEWAY:8081 wm-fo python WM_FO.py KAFKA_HOST KAFKA_PORT FO_01 peticiones.txt
-docker run -it --rm -e WM_FO_GATEWAY_URL=http://IP_GATEWAY:8081 wm-fo python WM_FO.py KAFKA_HOST KAFKA_PORT FO_02
+docker build -f Dockerfile.fo -t wm-fo .
+docker run -it --rm -e WM_FO_GATEWAY_URL=https://<dominio-del-gateway> wm-fo python WM_FO.py KAFKA_HOST KAFKA_PORT FO_01 peticiones.txt
+docker run -it --rm -e WM_FO_GATEWAY_URL=https://<dominio-del-gateway> wm-fo python WM_FO.py KAFKA_HOST KAFKA_PORT FO_02
 ```
-
-Operarios dados de alta: `FO_01`, `FO_02`, `FO_03`.
 Menú: `R <estacion> <segundos>`, `L` (estado de las estaciones), `F <fichero>`, `FIN`.
+`peticiones.txt`: una línea `id_estacion#segundos`. Las líneas con `//` se ignoran y entre
+peticiones hay 4 s.
 
-Fichero de peticiones (`peticiones.txt`): una por línea con el formato `id_estacion#segundos`;
-las líneas que empiezan por `//` se ignoran. Tras cada petición (con éxito o no) espera 4 s.
-
-## 3. Prueba en el aula (sin Railway): 1 PC central + 2 PCs
+## 5. Prueba en el aula (sin Railway): 1 PC central + 2 PCs
 
 | PC | Qué arranca |
 |---|---|
-| PC A (el nuestro) | Kafka + WM_Central + WM_FO_Gateway (panel Tkinter y web) |
-| PC B | WS_01 y WS_02 (monitor + engine de cada una) y FO_01 |
-| PC C | WS_03 y WS_04 y FO_02 (con `peticiones.txt`) |
+| PC A | Kafka + WM_Central + WM_Registry + WM_FO_Gateway (+ Front) |
+| PC B | WS_01 y WS_02 (monitor + engine) y FO_01 |
+| PC C | WS_03 y WS_04, FO_02 (con `peticiones.txt`) y WM_W |
 
 En todos: `pip install -r requirements.txt` y el repositorio actualizado (`git pull`).
 `IP_A` es la IPv4 del PC A en la red del aula (`ipconfig`).
 
-### 3.1 PC A
-Antes de arrancar la Central, define en PowerShell un secreto persistente para esta
-instalación (conserva el mismo valor en sus reinicios):
+### 5.1 PC A
+1. Certificados: `python generar_certificado.py IP_A` y `python generar_certificado.py --ws`.
+   Copiar `certs/servidor.crt`, `certs/ws.crt` y `certs/ws.key` a `certs/` en los PCs B y C.
+2. Firewall (PowerShell de administrador, una vez):
+   ```
+   netsh advfirewall firewall add rule name="WM" dir=in action=allow protocol=TCP localport=9092,5050,8080,8081,8443,3000
+   ```
+3. Kafka (ventana abierta): `ParteKafka\arrancar_kafka.bat IP_A`. Anuncia `IP_A:9092`. **No
+   borrar topics** con Kafka en Windows: tumba el broker.
+4. En cada ventana, las variables de la sección 1.1 que le tocan (`$env:NOMBRE = "valor"`).
+   Central y Registry, además, con el mismo `WM_DB` (por defecto los dos usan `database.db`
+   de la raíz del repo):
+   ```
+   python Central/WM_Central.py 5050 IP_A 9092
+   python Registry/WM_Registry.py            # https://IP_A:8443 con certs/servidor.*
+   $env:KAFKA_HOST="IP_A"; $env:KAFKA_PORT="9092"; $env:WM_FO_GATEWAY_PROXY_MODE="direct"
+   python WM_FO_Gateway.py
+   $env:API_CENTRAL_URL="http://127.0.0.1:8080"; node Front/server.js    # http://IP_A:3000
+   ```
 
-```
-$env:WM_KEY_ENCRYPTION_KEY = "<valor Base64 URL-safe generado>"
-```
-
-1. Abrir el firewall de Windows (PowerShell como administrador, una sola vez):
+### 5.2 PCs B y C
+1. Comprobar Kafka: `python ParteKafka/prueba_kafka.py IP_A 9092` (tiene que terminar en `[OK]`).
+2. Un terminal por proceso. El Engine va en el mismo PC que su Monitor (`127.0.0.1`) y cada WS
+   usa un puerto de Engine distinto:
    ```
-   netsh advfirewall firewall add rule name="WM Kafka" dir=in action=allow protocol=TCP localport=9092
-   netsh advfirewall firewall add rule name="WM Central" dir=in action=allow protocol=TCP localport=5050,8080,8081
-   ```
-2. Kafka (deja la ventana abierta):
-   ```
-   ParteKafka\arrancar_kafka.bat IP_A
-   ```
-   El script anuncia `IP_A:9092` a los clientes. Con el `localhost` de `server.properties` los otros
-   PCs conectan pero luego dan timeout. Además evita los dos fallos de Kafka en Windows 11
-   (el `wmic` que ya no existe y el cierre del broker al borrar segmentos viejos).
-   **No borrar topics** con Kafka en Windows: también tumba el broker.
-3. En las ventanas de Central y gateway, define el mismo secreto
-   `WM_FO_GATEWAY_HMAC_KEY` generado como Base64 URL-safe. Central:
-   `python Central/WM_Central.py 5050 IP_A 9092`.
-4. Gateway: configura `KAFKA_HOST=IP_A`, `KAFKA_PORT=9092`,
-   `WM_FO_GATEWAY_PROXY_MODE=direct` y ejecuta `python WM_FO_Gateway.py`.
-
-### 3.2 PCs B y C
-1. Comprobar Kafka antes de nada: `python ParteKafka/prueba_kafka.py IP_A 9092` (tiene que terminar en `[OK]`).
-2. Un terminal por proceso. El engine va en el mismo PC que su monitor (`127.0.0.1`) y cada WS usa
-   un puerto de engine distinto:
-   ```
-   python WM_WS_M.py 8001 IP_A 5050 WS_01 Bosque_Dioses
+   python WM_WS_M.py 8001 IP_A 5050 https://IP_A:8443 WS_01 Bosque_Dioses
    python WM_WS_E.py IP_A 9092 127.0.0.1 8001
-   python WM_WS_M.py 8002 IP_A 5050 WS_02 Patio_Armas
+   python WM_WS_M.py 8002 IP_A 5050 https://IP_A:8443 WS_02 Patio_Armas
    python WM_WS_E.py IP_A 9092 127.0.0.1 8002
    $env:WM_FO_GATEWAY_URL = "http://IP_A:8081"
    python WM_FO.py IP_A 9092 FO_01
+   python WM_W.py http://IP_A:8080          # en el PC C, con OPENWEATHER_KEY y WM_API_SERVICE_TOKEN
    ```
-   Cada engine guarda su riego en curso en `riego_WS_xx.json` en la carpeta desde la que se lanza:
-   para probar la caída del engine hay que volver a lanzarlo desde la misma carpeta.
+   Cada Engine guarda su riego en curso en `riego_WS_xx.json` en la carpeta desde la que se
+   lanza. Para probar la caída del Engine, hay que volver a lanzarlo desde la misma carpeta.
 
-## 4. Pruebas en local (sin Railway ni Docker)
-
-Kafka local con `ParteKafka\arrancar_kafka.bat localhost`, Central y gateway en terminales
-separados. Define el mismo `WM_FO_GATEWAY_HMAC_KEY` en ambos procesos; para el gateway usa
-`WM_FO_GATEWAY_PROXY_MODE=direct`. Para cada FO, define
-`WM_FO_GATEWAY_URL=http://127.0.0.1:8081`:
+## 6. Pruebas en local (un solo PC)
 
 ```
+ParteKafka\arrancar_kafka.bat localhost
+python generar_certificado.py ; python generar_certificado.py --ws
 python Central/WM_Central.py 5050 localhost 9092
-python WM_FO_Gateway.py
-python WM_WS_M.py 8000 127.0.0.1 5050 WS_01 Bosque_Dioses
+python Registry/WM_Registry.py
+python WM_FO_Gateway.py                     # con WM_FO_GATEWAY_PROXY_MODE=direct
+python WM_WS_M.py 8000 127.0.0.1 5050 https://127.0.0.1:8443 WS_01 Bosque_Dioses
 python WM_WS_E.py localhost 9092 127.0.0.1 8000
 python WM_FO.py localhost 9092 FO_01 peticiones.txt
 ```
 
 En local se abre el panel de escritorio (Tkinter) y además el panel web en http://localhost:8080.
+
+## 7. API_Central
+
+| Método | Ruta | Auth | Función |
+|---|---|---|---|
+| `GET` | `/api/v1/estaciones` | — | Estado operativo, registro, conexión, clave (`VIGENTE`/`REVOCADA`/`SIN_CLAVE`), alerta climática |
+| `GET` | `/api/v1/operarios` | — | `ACTIVO` (actividad en los últimos 5 min), `INACTIVO`, `SIN_ACTIVIDAD`; riegos en curso |
+| `GET` | `/api/v1/riegos/activos` | — | Riegos sin terminar |
+| `GET` | `/api/v1/clima` | — | Último clima recibido de WM_W por estación |
+| `GET` | `/api/v1/eventos` | — | Últimos mensajes de la Central (para el Front) |
+| `PUT` / `DELETE` | `/api/clima/<id>` | servicio | Clima enviado por WM_W / dejar de vigilar una WS |
+| `PUT` / `DELETE` | `/api/v1/estaciones/<id>/alerta-climatica` | servicio | Activar / cancelar una alerta a mano |
+| `POST` | `/api/alta`, `/api/orden`, `/api/revocar` | panel | Acciones del panel web |
+| cualquiera | `/registry/...` | (las del Registry) | Proxy al WM_Registry embebido (solo si existe `WM_REGISTRY_INTERNAL_URL`) |
+
+"servicio" = `Authorization: Bearer <WM_API_SERVICE_TOKEN>`; "panel" = `Bearer <WM_PANEL_TOKEN>`.
+
+## 8. Auditoría
+
+Todos los eventos (altas y bajas del Registry, autenticaciones, revocaciones, órdenes,
+peticiones FO, alertas climáticas, accesos rechazados al panel) se guardan como filas en
+la tabla `auditoria` de `WM_DB`, con fecha, IP de origen, acción y el evento JSON. La IP
+de una WS es la del peer TCP. La del Registry en Railway es la que reenvía la Central en
+`X-Forwarded-For`, que el Registry solo acepta si la petición le llega desde 127.0.0.1. La
+de un FO la firma el gateway y nunca sale del cuerpo del mensaje. Las claves, credenciales
+y tokens no se escriben en los logs.

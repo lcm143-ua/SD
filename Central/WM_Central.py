@@ -16,6 +16,8 @@ import logging
 from datetime import datetime, timezone
 from collections import deque
 from contextlib import closing, contextmanager
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -3915,6 +3917,55 @@ class PanelWeb(BaseHTTPRequestHandler):
             raise ValueError("el cuerpo JSON debe ser un objeto")
         return datos
 
+    def es_ruta_registry(self):
+        path = self.path.split("?", 1)[0]
+        return path == "/registry" or path.startswith("/registry/")
+
+    def proxy_registry(self):
+        # Railway solo da un dominio HTTPS por servicio y los volúmenes no se comparten
+        # entre servicios. Por eso, en la nube, WM_Registry corre en este mismo contenedor
+        # (misma BD, WM_DB) escuchando solo en 127.0.0.1, y aquí se le reenvía
+        # https://<central>/registry/... El TLS lo pone Railway en su dominio público.
+        destino = os.environ.get("WM_REGISTRY_INTERNAL_URL", "").strip().rstrip("/")
+        if not destino:
+            self.error_json(404, "not_found", "Recurso no encontrado")
+            return
+        ruta = self.path[len("/registry"):] or "/"
+        if not ruta.startswith("/"):
+            ruta = "/" + ruta
+        try:
+            longitud = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            self.error_json(400, "invalid_request", "Content-Length no válido")
+            return
+        if longitud < 0 or longitud > 16384:
+            self.error_json(413, "payload_too_large", "El cuerpo supera el tamaño permitido")
+            return
+        cuerpo = self.rfile.read(longitud) if longitud else None
+        cabeceras = {}
+        for nombre in ("Authorization", "Content-Type"):
+            if self.headers.get(nombre):
+                cabeceras[nombre] = self.headers[nombre]
+        # IP real del cliente para la auditoría del Registry (Railway la pone en X-Forwarded-For)
+        reenviada = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        cabeceras["X-Forwarded-For"] = reenviada or self.client_address[0]
+        peticion = urllib.request.Request(destino + ruta, data=cuerpo, headers=cabeceras,
+                                          method=self.command)
+        try:
+            with urllib.request.urlopen(peticion, timeout=5) as respuesta:
+                codigo, tipo, datos = respuesta.status, respuesta.headers.get("Content-Type"), respuesta.read()
+        except urllib.error.HTTPError as error:
+            codigo, tipo, datos = error.code, error.headers.get("Content-Type"), error.read()
+        except (urllib.error.URLError, OSError):
+            self.error_json(502, "registry_unavailable", "WM_Registry no responde")
+            return
+        self.send_response(codigo)
+        self.send_header("Content-Type", tipo or "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(datos)))
+        self.send_header("Cache-Control", "no-store")   # el alta devuelve la credencial
+        self.end_headers()
+        self.wfile.write(datos)
+
     def obtener_alerta_path(self):
         # /api/v1/estaciones/<id>/alerta-climatica o /api/clima/<id> (contrato de WM_W)
         path = self.path.split("?", 1)[0]
@@ -3934,6 +3985,9 @@ class PanelWeb(BaseHTTPRequestHandler):
         return id_estacion
 
     def do_GET(self):
+        if self.es_ruta_registry():
+            self.proxy_registry()
+            return
         path = self.path.split("?", 1)[0]
         if path == "/":
             self.responder(200, "text/html; charset=utf-8", PAGINA_WEB.encode(FORMAT))
@@ -4111,6 +4165,9 @@ class PanelWeb(BaseHTTPRequestHandler):
                 details={"request_kind": ruta, "station_id": estacion})
 
     def do_POST(self):
+        if self.es_ruta_registry():
+            self.proxy_registry()
+            return
         ruta = self.path.split("?", 1)[0]
         if ruta not in ("/api/alta", "/api/orden", "/api/revocar"):
             self.error_json(404, "not_found", "Recurso no encontrado")
@@ -4168,6 +4225,9 @@ class PanelWeb(BaseHTTPRequestHandler):
         return self.path.split("?", 1)[0].startswith("/api/clima/")
 
     def do_PUT(self):
+        if self.es_ruta_registry():
+            self.proxy_registry()
+            return
         # PUT /api/clima/<id>: clima de la WS que envía WM_W cada 4 s (contrato del README).
         # PUT /api/v1/estaciones/<id>/alerta-climatica: activa una alerta directamente.
         # Los dos exigen el token de servicio (WM_API_SERVICE_TOKEN), que solo tiene WM_W.
@@ -4213,6 +4273,9 @@ class PanelWeb(BaseHTTPRequestHandler):
             self.error_json(500, "database_error", "No se pudo guardar la alerta climática")
 
     def do_DELETE(self):
+        if self.es_ruta_registry():
+            self.proxy_registry()
+            return
         # DELETE /api/clima/<id>: WM_W deja de vigilar la WS (se borra su clima y su alerta).
         # DELETE /api/v1/estaciones/<id>/alerta-climatica: cancela la alerta.
         id_estacion = self.obtener_alerta_path()
@@ -4250,6 +4313,9 @@ class PanelWeb(BaseHTTPRequestHandler):
             self.error_json(500, "database_error", "No se pudo cancelar la alerta climática")
 
     def do_PATCH(self):
+        if self.es_ruta_registry():
+            self.proxy_registry()
+            return
         self.error_json(405, "method_not_allowed", "Método no permitido")
 
     def log_message(self, *args):

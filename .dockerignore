@@ -5,3 +5,7 @@ __pycache__
 **/__pycache__
 **/database.db
 Central/InvernaliaZonas.jpg
+certs
+*.key
+credenciales_*.json
+*.db
