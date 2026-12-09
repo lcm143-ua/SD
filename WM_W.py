@@ -26,6 +26,8 @@ import requests
 
 URL = "https://api.openweathermap.org/data/2.5/weather"
 API_KEY = os.environ.get("OPENWEATHER_KEY")     # la clave no va en el código
+# Token de servicio de API_Central: sin él la Central no acepta los avisos (401)
+TOKEN_CENTRAL = os.environ.get("WM_API_SERVICE_TOKEN")
 FICHERO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ciudades.json")
 INTERVALO = 4           # segundos entre consultas
 TIMEOUT = 3             # segundos máximos de espera por petición HTTP
@@ -41,6 +43,7 @@ despertar = threading.Event()   # adelanta el siguiente ciclo tras un cambio en 
 url_central = None      # p. ej. http://127.0.0.1:8080 (llega por argumento)
 central_ok = True       # para avisar una sola vez de que la central no responde
 rechazos = {}           # id_ws -> último código de rechazo avisado (evita repetirlo cada 4 s)
+aviso_token = None      # 401/503 ya avisado (token de servicio mal configurado)
 mtime_fichero = None    # última versión de ciudades.json que se ha leído
 
 # ---------------------------------------------------------------- consola
@@ -187,10 +190,11 @@ def recargar_si_cambia(forzar=False, avisar=True):
 
 def hablar_central(metodo, id_ws, datos=None):
     # Devuelve True si la central ha respondido (aunque sea con un rechazo)
-    global central_ok
+    global central_ok, aviso_token
     try:
+        cabeceras = {"Authorization": f"Bearer {TOKEN_CENTRAL}"} if TOKEN_CENTRAL else {}
         r = requests.request(metodo, f"{url_central}/api/clima/{quote(id_ws, safe='')}",
-                             json=datos, timeout=TIMEOUT)
+                             json=datos, headers=cabeceras, timeout=TIMEOUT)
     except requests.RequestException as e:
         if central_ok:
             log(f"[CENTRAL] Imposible conectar con WM_Central ({type(e).__name__}), se reintenta en cada ciclo")
@@ -199,6 +203,15 @@ def hablar_central(metodo, id_ws, datos=None):
     if not central_ok:
         log("[CENTRAL] Conexión recuperada")
     central_ok = True
+    if r.status_code in (401, 503):
+        # Problema de configuración, no de una WS concreta: se avisa una sola vez
+        if aviso_token != r.status_code:
+            log("[CENTRAL] La Central no tiene configurado WM_API_SERVICE_TOKEN: no acepta avisos de clima"
+                if r.status_code == 503 else
+                "[CENTRAL] Token rechazado: WM_API_SERVICE_TOKEN no coincide con el de la Central")
+        aviso_token = r.status_code
+        return False
+    aviso_token = None
     if r.status_code >= 500:
         log(f"[CENTRAL] Error interno {r.status_code} con {id_ws}")
         return False
@@ -325,6 +338,9 @@ def main():
         print("  PowerShell: $env:OPENWEATHER_KEY = \"tu_clave\"")
         print("  cmd:        set OPENWEATHER_KEY=tu_clave")
         sys.exit(1)
+    if not TOKEN_CENTRAL:
+        print("[AVISO] Falta WM_API_SERVICE_TOKEN (el mismo que en la Central): la Central rechazará los avisos")
+        print("  PowerShell: $env:WM_API_SERVICE_TOKEN = \"token\"")
 
     os.system("")       # activa los códigos de color/cursor en la consola de Windows
     if not os.path.exists(FICHERO):

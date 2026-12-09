@@ -269,6 +269,19 @@ cursor.execute("""
         BlockApplied INTEGER NOT NULL DEFAULT 0
     )
 """)
+# Último clima que WM_W ha comunicado de cada WS (PUT /api/clima/<id>), para el Front
+cursor.execute("""
+    CREATE TABLE IF NOT EXISTS wm_weather(
+        StationID TEXT PRIMARY KEY,
+        Ciudad TEXT NOT NULL,
+        Temp REAL NOT NULL,
+        Descripcion TEXT NOT NULL,
+        Alerta INTEGER NOT NULL,
+        Motivo TEXT NOT NULL,
+        Hora TEXT,
+        RecibidoAt TEXT NOT NULL
+    )
+""")
 
 cursor.executemany("INSERT OR IGNORE INTO operarios (ID, Nombre) VALUES (?, ?)", OPERARIOS_INICIALES)
 cursor.executemany("INSERT OR IGNORE INTO estaciones (ID, Location, Status) VALUES (?, ?, 'OFFLINE')", ESTACIONES_INICIALES)
@@ -347,7 +360,7 @@ AUDIT_DETAIL_KEYS = frozenset({
     "irrigation_id", "source_ip_status", "source_ip_source", "transport",
     "topic", "partition", "offset", "error_type", "result_code",
     "reconnected", "key_restored", "location", "station_ip", "database_persisted",
-    "order_delivered", "request_kind",
+    "order_delivered", "request_kind", "temperature_c",
 })
 AUDIT_SAFE_REASONS = frozenset({
     "TIEMPO", "MANUAL", "FUGA", "APAGADO", "BLOQUEO", "SIN_MONITOR",
@@ -783,6 +796,153 @@ def _cancelar_alerta_climatica(id_estacion):
     if reactivar:
         orden_entregada = enviar_orden(id_estacion, f"ACTIVAR#{id_estacion}")
     return alerta_encontrada, reactivar, orden_entregada
+
+
+def activar_alerta_climatica(id_estacion, descripcion, severidad):
+    # Activa (o actualiza) la alerta climática de una WS. Si la WS está disponible y no
+    # riega, se para ya (BLOQUEAR); si está regando, el riego acaba con normalidad y el
+    # bloqueo se aplica al terminar (riego_finalizado / cambiar_estado_monitor).
+    # Devuelve (alerta_nueva, bloqueo_aplicado, orden_entregada). LookupError si la WS no existe.
+    orden_entregada = None
+    with lock_estaciones:
+        estacion = estaciones.get(id_estacion)
+        with transaccion() as c:
+            if c.execute("SELECT 1 FROM estaciones WHERE ID = ?", (id_estacion,)).fetchone() is None:
+                raise LookupError(id_estacion)
+            nueva = not _alerta_climatica_activa(c, id_estacion)
+            # AlertAt se conserva: es cuándo empezó la alerta, no el último aviso
+            c.execute("""
+                INSERT INTO wm_weather_alerts (StationID, AlertAt, Description, Severity)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(StationID) DO UPDATE SET
+                    Description = excluded.Description,
+                    Severity = excluded.Severity
+            """, (id_estacion, ahora(), descripcion, severidad))
+            bloqueo_pendiente = (
+                estacion is not None
+                and estacion["estado"] == "AVAILABLE"
+                and not estacion["bloqueada"]
+                and not estacion.get("riego_pendiente", False)
+                and c.execute(
+                    "SELECT 1 FROM riegos WHERE Estacion = ? AND Fin IS NULL",
+                    (id_estacion,),
+                ).fetchone() is None
+            )
+            if bloqueo_pendiente:
+                c.execute("UPDATE estaciones SET Status = 'STOPPED' WHERE ID = ?", (id_estacion,))
+                c.execute(
+                    "UPDATE wm_weather_alerts SET BlockApplied = 1 WHERE StationID = ?",
+                    (id_estacion,),
+                )
+                estacion["estado"] = "STOPPED"
+            bloqueo_aplicado = bool(c.execute(
+                "SELECT BlockApplied FROM wm_weather_alerts WHERE StationID = ?",
+                (id_estacion,),
+            ).fetchone()[0])
+    if bloqueo_pendiente:
+        orden_entregada = enviar_orden(id_estacion, f"BLOQUEAR#{id_estacion}")
+    return nueva, bloqueo_aplicado, orden_entregada
+
+
+def _texto_clima(datos):
+    return f"{datos['ciudad']}, {datos['temp']:.1f} ºC, {datos['descripcion']}"
+
+
+def validar_clima(datos):
+    # Cuerpo de PUT /api/clima/<id> (contrato del README):
+    #   {"ciudad", "temp", "descripcion", "alerta", "motivo", "hora"}
+    textos = {"ciudad": 100, "descripcion": 200, "motivo": 100}
+    for campo, maximo in textos.items():
+        valor = datos.get(campo)
+        if not isinstance(valor, str) or len(valor) > maximo or (campo == "ciudad" and not valor.strip()):
+            raise ValueError(f"'{campo}' debe ser un texto de como mucho {maximo} caracteres")
+    temp = datos.get("temp")
+    if isinstance(temp, bool) or not isinstance(temp, (int, float)) or not -100 <= temp <= 100:
+        raise ValueError("'temp' debe ser un número (ºC)")
+    if not isinstance(datos.get("alerta"), bool):
+        raise ValueError("'alerta' debe ser true o false")
+    hora = datos.get("hora")
+    if hora is not None and (not isinstance(hora, str) or len(hora) > 40):
+        raise ValueError("'hora' no válida")
+    return {
+        "ciudad": _limpiar(datos["ciudad"].strip(), 100),
+        "temp": float(temp),
+        "descripcion": _limpiar(datos["descripcion"].strip(), 200),
+        "alerta": datos["alerta"],
+        "motivo": _limpiar(datos["motivo"].strip(), 100),
+        "hora": _limpiar(hora, 40),
+    }
+
+
+def recibir_clima(id_estacion, datos, addr):
+    # WM_W manda el clima de cada WS cada 4 s. Se guarda siempre (para el Front) y
+    # solo se actúa en los cambios: alerta=true activa la alerta, alerta=false la cancela.
+    # Devuelve el JSON de respuesta. LookupError si la WS no existe.
+    with transaccion() as c:
+        if c.execute("SELECT 1 FROM estaciones WHERE ID = ?", (id_estacion,)).fetchone() is None:
+            raise LookupError(id_estacion)
+        c.execute("""
+            INSERT INTO wm_weather (StationID, Ciudad, Temp, Descripcion, Alerta, Motivo, Hora, RecibidoAt)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(StationID) DO UPDATE SET
+                Ciudad = excluded.Ciudad, Temp = excluded.Temp,
+                Descripcion = excluded.Descripcion, Alerta = excluded.Alerta,
+                Motivo = excluded.Motivo, Hora = excluded.Hora, RecibidoAt = excluded.RecibidoAt
+        """, (id_estacion, datos["ciudad"], datos["temp"], datos["descripcion"],
+              int(datos["alerta"]), datos["motivo"], datos["hora"], ahora()))
+        alerta_previa = _alerta_climatica_activa(c, id_estacion)
+
+    detalles = {"station_id": id_estacion, "location": datos["ciudad"], "temperature_c": datos["temp"]}
+    if datos["alerta"]:
+        descripcion = f"Alerta de WM_W: {datos['motivo'] or 'clima adverso'} ({_texto_clima(datos)})"
+        nueva, bloqueo_aplicado, orden_entregada = activar_alerta_climatica(id_estacion, descripcion, "WARNING")
+        if nueva:
+            log(f"[CLIMA] ALERTA en '{id_estacion}': {datos['motivo']} ({_texto_clima(datos)})."
+                + (" Estación parada" if bloqueo_aplicado else " Se parará al terminar el riego en curso"))
+            auditar("WEATHER_ALERT", "ACTIVATED", id_estacion, addr, descripcion,
+                    actor_type="WM_W", details=detalles)
+        return {"ok": True, "estacion": id_estacion, "alerta_climatica": "activa",
+                "bloqueo_aplicado": bloqueo_aplicado, "orden_entregada": orden_entregada}
+
+    reactivada = orden_entregada = None
+    if alerta_previa:
+        _, reactivada, orden_entregada = _cancelar_alerta_climatica(id_estacion)
+        log(f"[CLIMA] FIN DE ALERTA en '{id_estacion}' ({_texto_clima(datos)})."
+            + (" Estación restaurada" if reactivada else ""))
+        auditar("WEATHER_ALERT", "CANCELLED", id_estacion, addr,
+                f"Fin de alerta de WM_W ({_texto_clima(datos)})", actor_type="WM_W", details=detalles)
+    return {"ok": True, "estacion": id_estacion, "alerta_climatica": "inactiva",
+            "estacion_reactivada": reactivada, "orden_entregada": orden_entregada}
+
+
+def dejar_de_vigilar_clima(id_estacion, addr):
+    # DELETE /api/clima/<id>: WM_W ya no vigila la WS. Se borra su clima y se cancela su alerta.
+    with transaccion() as c:
+        if c.execute("SELECT 1 FROM estaciones WHERE ID = ?", (id_estacion,)).fetchone() is None:
+            raise LookupError(id_estacion)
+        c.execute("DELETE FROM wm_weather WHERE StationID = ?", (id_estacion,))
+    encontrada, reactivada, orden_entregada = _cancelar_alerta_climatica(id_estacion)
+    if encontrada:
+        log(f"[CLIMA] WM_W deja de vigilar '{id_estacion}': alerta cancelada")
+        auditar("WEATHER_ALERT", "CANCELLED", id_estacion, addr,
+                "WM_W deja de vigilar la estación", actor_type="WM_W",
+                details={"station_id": id_estacion})
+    return {"ok": True, "estacion": id_estacion,
+            "alerta_climatica": "cancelada" if encontrada else "inexistente",
+            "estacion_reactivada": reactivada, "orden_entregada": orden_entregada}
+
+
+def climas_actuales():
+    with closing(sqlite3.connect(DB_PATH)) as c:
+        filas = c.execute("""
+            SELECT w.StationID, w.Ciudad, w.Temp, w.Descripcion, w.Alerta, w.Motivo, w.Hora,
+                   w.RecibidoAt, a.AlertAt
+            FROM wm_weather w LEFT JOIN wm_weather_alerts a ON a.StationID = w.StationID
+            ORDER BY w.StationID
+        """).fetchall()
+    return [{"estacion": f[0], "ciudad": f[1], "temp": f[2], "descripcion": f[3],
+             "alerta": bool(f[4]), "motivo": f[5], "hora": f[6], "recibido": f[7],
+             "alerta_desde": f[8]} for f in filas]
 
 
 @contextmanager
@@ -3731,12 +3891,14 @@ class PanelWeb(BaseHTTPRequestHandler):
         return datos
 
     def obtener_alerta_path(self):
-        prefijo = "/api/v1/estaciones/"
-        sufijo = "/alerta-climatica"
+        # /api/v1/estaciones/<id>/alerta-climatica o /api/clima/<id> (contrato de WM_W)
         path = self.path.split("?", 1)[0]
-        if not path.startswith(prefijo) or not path.endswith(sufijo):
+        if path.startswith("/api/clima/"):
+            id_estacion = path[len("/api/clima/"):]
+        elif path.startswith("/api/v1/estaciones/") and path.endswith("/alerta-climatica"):
+            id_estacion = path[len("/api/v1/estaciones/"):-len("/alerta-climatica")]
+        else:
             return None
-        id_estacion = path[len(prefijo):-len(sufijo)]
         if (
             not id_estacion
             or "/" in id_estacion
@@ -3826,6 +3988,11 @@ class PanelWeb(BaseHTTPRequestHandler):
                 self.responder_json(200, {"items": elementos})
             except sqlite3.Error:
                 self.error_json(500, "database_error", "No se pudieron consultar las estaciones")
+        elif path in ("/api/v1/clima", "/api/clima"):
+            try:
+                self.responder_json(200, {"items": climas_actuales()})
+            except sqlite3.Error:
+                self.error_json(500, "database_error", "No se pudo consultar el clima")
         elif path == "/api/v1/riegos/activos":
             try:
                 with closing(sqlite3.connect(DB_PATH)) as c:
@@ -3929,7 +4096,13 @@ class PanelWeb(BaseHTTPRequestHandler):
             self.auditar_panel(ruta, False, f"Orden rechazada: {e}")
             self.responder_json(400, {"ok": False, "error": str(e)})
 
+    def es_ruta_clima(self):
+        return self.path.split("?", 1)[0].startswith("/api/clima/")
+
     def do_PUT(self):
+        # PUT /api/clima/<id>: clima de la WS que envía WM_W cada 4 s (contrato del README).
+        # PUT /api/v1/estaciones/<id>/alerta-climatica: activa una alerta directamente.
+        # Los dos exigen el token de servicio (WM_API_SERVICE_TOKEN), que solo tiene WM_W.
         id_estacion = self.obtener_alerta_path()
         if id_estacion is None:
             self.error_json(404, "not_found", "Recurso no encontrado")
@@ -3941,6 +4114,9 @@ class PanelWeb(BaseHTTPRequestHandler):
             return
         try:
             datos = self.leer_json()
+            if self.es_ruta_clima():
+                self.responder_json(200, recibir_clima(id_estacion, validar_clima(datos), self.client_address))
+                return
             descripcion = datos.get("descripcion")
             severidad = datos.get("severidad", "WARNING")
             if (
@@ -3952,50 +4128,8 @@ class PanelWeb(BaseHTTPRequestHandler):
                 or len(severidad.strip()) > 32
             ):
                 raise ValueError("descripcion y severidad deben ser textos válidos")
-            descripcion = descripcion.strip()
-            severidad = severidad.strip().upper()
-            orden_entregada = None
-            with lock_estaciones:
-                estacion = estaciones.get(id_estacion)
-                with transaccion() as c:
-                    if not estacion_registrada_en(c, id_estacion):
-                        self.error_json(404, "station_not_found", "La estación no existe o no está registrada")
-                        return
-                    c.execute("""
-                        INSERT INTO wm_weather_alerts (StationID, AlertAt, Description, Severity)
-                        VALUES (?, ?, ?, ?)
-                        ON CONFLICT(StationID) DO UPDATE SET
-                            AlertAt = excluded.AlertAt,
-                            Description = excluded.Description,
-                            Severity = excluded.Severity
-                    """, (id_estacion, ahora(), descripcion, severidad))
-                    bloqueo_pendiente = (
-                        estacion is not None
-                        and estacion["estado"] == "AVAILABLE"
-                        and not estacion["bloqueada"]
-                        and not estacion.get("riego_pendiente", False)
-                        and c.execute(
-                            "SELECT 1 FROM riegos WHERE Estacion = ? AND Fin IS NULL",
-                            (id_estacion,),
-                        ).fetchone() is None
-                    )
-                    if bloqueo_pendiente:
-                        c.execute(
-                            "UPDATE estaciones SET Status = 'STOPPED' WHERE ID = ?",
-                            (id_estacion,),
-                        )
-                        c.execute(
-                            "UPDATE wm_weather_alerts SET BlockApplied = 1 WHERE StationID = ?",
-                            (id_estacion,),
-                        )
-                        estacion["estado"] = "STOPPED"
-                    alerta = c.execute(
-                        "SELECT BlockApplied FROM wm_weather_alerts WHERE StationID = ?",
-                        (id_estacion,),
-                    ).fetchone()
-                    bloqueo_aplicado = bool(alerta[0])
-            if bloqueo_pendiente:
-                orden_entregada = enviar_orden(id_estacion, f"BLOQUEAR#{id_estacion}")
+            _, bloqueo_aplicado, orden_entregada = activar_alerta_climatica(
+                id_estacion, descripcion.strip(), severidad.strip().upper())
             self.responder_json(200, {
                 "ok": True,
                 "estacion": id_estacion,
@@ -4003,12 +4137,16 @@ class PanelWeb(BaseHTTPRequestHandler):
                 "bloqueo_aplicado": bloqueo_aplicado,
                 "orden_entregada": orden_entregada,
             })
+        except LookupError:
+            self.error_json(404, "station_not_found", "La estación no existe")
         except ValueError as e:
             self.error_json(400, "invalid_request", str(e))
         except sqlite3.Error:
             self.error_json(500, "database_error", "No se pudo guardar la alerta climática")
 
     def do_DELETE(self):
+        # DELETE /api/clima/<id>: WM_W deja de vigilar la WS (se borra su clima y su alerta).
+        # DELETE /api/v1/estaciones/<id>/alerta-climatica: cancela la alerta.
         id_estacion = self.obtener_alerta_path()
         if id_estacion is None:
             self.error_json(404, "not_found", "Recurso no encontrado")
@@ -4019,6 +4157,9 @@ class PanelWeb(BaseHTTPRequestHandler):
         if not self.autorizar_servicio():
             return
         try:
+            if self.es_ruta_clima():
+                self.responder_json(200, dejar_de_vigilar_clima(id_estacion, self.client_address))
+                return
             with closing(sqlite3.connect(DB_PATH)) as c:
                 existe = c.execute(
                     "SELECT 1 FROM estaciones WHERE ID = ?",
@@ -4035,6 +4176,8 @@ class PanelWeb(BaseHTTPRequestHandler):
                 "estacion_reactivada": reactivada,
                 "orden_entregada": orden_entregada,
             })
+        except LookupError:
+            self.error_json(404, "station_not_found", "La estación no existe")
         except sqlite3.Error:
             self.error_json(500, "database_error", "No se pudo cancelar la alerta climática")
 
