@@ -1,0 +1,8 @@
+# WM Front (panel público). En Railway: servicio aparte con la variable
+# RAILWAY_DOCKERFILE_PATH=Dockerfile.front y API_CENTRAL_URL=https://<central>.up.railway.app
+FROM node:20-alpine
+WORKDIR /app
+COPY Front/server.js Front/index.html ./
+ENV NODE_ENV=production
+EXPOSE 3000
+CMD ["node", "server.js"]

@@ -470,9 +470,22 @@ def _addr_estacion(id_estacion):
         return estacion.get("addr") if estacion is not None else None
 
 
+# Última actividad de cada operario (FO). Los FO hablan por Kafka y no tienen una
+# conexión que vigilar: se consideran activos si han hecho algo en los últimos minutos.
+actividad_operarios = {}
+lock_operarios = threading.Lock()
+OPERARIO_ACTIVO_SEGUNDOS = 300
+
+
 def _auditar_accion_fo(
     id_operario, accion, descripcion, details=None, record=None, attestation=None,
 ):
+    with lock_operarios:
+        actividad_operarios[_limpiar(id_operario)] = {
+            "instante": time.time(),
+            "fecha": ahora(),
+            "accion": _limpiar(descripcion, 120),
+        }
     parametros = dict(details or {})
     if record is not None:
         parametros.update({
@@ -3835,6 +3848,18 @@ setInterval(refrescar, 1000);
 </body></html>
 """
 
+def tipo_evento(linea):
+    # Clasificación de una línea del registro para el Front
+    t = linea.upper()
+    if "[CLIMA]" in t:
+        return "clima"
+    if any(p in t for p in ("ERROR", "KO", "AVERÍA", "FUGA", "DENEG", "RECHAZ", "REVOC", "NO SE PUEDE")):
+        return "error"
+    if any(p in t for p in ("[BLOQUEO]", "[DESCONEXION]", "[LATIDO]", "OFFLINE")):
+        return "aviso"
+    return "info"
+
+
 def buscar_mapa():
     # Mismos nombres que el panel de escritorio; el PNG va primero porque pesa menos
     for nombre in ("InvernaliaZonas.png", "InvernaliaZonas.jpg"):
@@ -3928,25 +3953,48 @@ class PanelWeb(BaseHTTPRequestHandler):
                      "log": list(historial_log)}
             self.responder_json(200, datos)
         elif path == "/api/v1/operarios":
+            # Estado de cada FO según su última actividad, y sus riegos en curso
             try:
                 with closing(sqlite3.connect(DB_PATH)) as c:
-                    filas = c.execute(
-                        "SELECT ID, Nombre FROM operarios ORDER BY ID"
-                    ).fetchall()
-                self.responder_json(200, {
-                    "items": [
-                        {"id": fila[0], "nombre": fila[1], "estado": "UNKNOWN", "conectado": None}
-                        for fila in filas
-                    ]
-                })
+                    filas = c.execute("SELECT ID, Nombre FROM operarios ORDER BY ID").fetchall()
+                    riegos = dict(c.execute(
+                        "SELECT Operario, COUNT(*) FROM riegos WHERE Fin IS NULL GROUP BY Operario"
+                    ).fetchall())
+                with lock_operarios:
+                    actividad = dict(actividad_operarios)
+                elementos = []
+                for id_operario, nombre in filas:
+                    act = actividad.get(id_operario)
+                    if id_operario == OPERARIO_CENTRAL:
+                        estado = "CENTRAL"
+                    elif act is None:
+                        estado = "SIN_ACTIVIDAD"
+                    elif time.time() - act["instante"] <= OPERARIO_ACTIVO_SEGUNDOS:
+                        estado = "ACTIVO"
+                    else:
+                        estado = "INACTIVO"
+                    elementos.append({
+                        "id": id_operario,
+                        "nombre": nombre,
+                        "estado": estado,
+                        "ultima_actividad": act["fecha"] if act else None,
+                        "ultima_accion": act["accion"] if act else None,
+                        "riegos_en_curso": riegos.get(id_operario, 0),
+                    })
+                self.responder_json(200, {"items": elementos})
             except sqlite3.Error:
                 self.error_json(500, "database_error", "No se pudieron consultar los operarios")
         elif path == "/api/v1/estaciones":
+            # Estado de cada WS: registro (Registry), conexión, clave (nunca la clave en sí),
+            # estado operativo, riego en curso y alerta climática
             try:
                 with closing(sqlite3.connect(DB_PATH)) as c:
-                    filas = c.execute(
-                        "SELECT ID, Location, Sector, Status, RegistryStatus FROM estaciones ORDER BY ID"
-                    ).fetchall()
+                    filas = c.execute("""
+                        SELECT e.ID, e.Location, e.Sector, e.Status, e.RegistryStatus, e.RegistryAt,
+                               EXISTS (SELECT 1 FROM station_keys k WHERE k.StationID = e.ID),
+                               (SELECT s.SessionID FROM wm_station_crypto_sessions s WHERE s.StationID = e.ID)
+                        FROM estaciones e ORDER BY e.ID
+                    """).fetchall()
                     alertas = {
                         fila[0]: {
                             "descripcion": fila[1],
@@ -3965,29 +4013,49 @@ class PanelWeb(BaseHTTPRequestHandler):
                             "flow": estacion.get("flow"),
                             "accum": estacion.get("accum"),
                             "operator": estacion.get("operator"),
+                            "conectada": estacion.get("conn") is not None,
+                            "clave_revocada": estacion.get("clave_revocada", False),
                         }
                         for id_estacion, estacion in estaciones.items()
                     }
                 elementos = []
-                for fila in filas:
-                    estado = estados_memoria.get(fila[0], {})
+                for (id_estacion, ubicacion, sector, estado_bd, registro, fecha_alta,
+                     tiene_clave, sesion) in filas:
+                    estado = estados_memoria.get(id_estacion, {})
+                    if tiene_clave and not estado.get("clave_revocada"):
+                        clave = "VIGENTE"
+                    elif sesion is not None:
+                        clave = "REVOCADA"
+                    else:
+                        clave = "SIN_CLAVE"
                     elementos.append({
-                        "id": fila[0],
-                        "ubicacion": fila[1],
-                        "sector": estado.get("sector", fila[2]),
-                        "estado": estado.get("estado", fila[3]),
-                        "registry_status": fila[4],
+                        "id": id_estacion,
+                        "ubicacion": ubicacion,
+                        "sector": estado.get("sector", sector),
+                        "estado": estado.get("estado", estado_bd),
+                        "registry_status": registro,
+                        "fecha_alta": fecha_alta,
+                        "conectada": estado.get("conectada", False),
+                        "clave": clave,
+                        "sesion": sesion,
                         "flow": estado.get("flow"),
                         "accum": estado.get("accum"),
                         "operator": estado.get("operator"),
                         "alerta_climatica": (
-                            {"activa": True, **alertas[fila[0]]}
-                            if fila[0] in alertas else {"activa": False}
+                            {"activa": True, **alertas[id_estacion]}
+                            if id_estacion in alertas else {"activa": False}
                         ),
                     })
                 self.responder_json(200, {"items": elementos})
             except sqlite3.Error:
                 self.error_json(500, "database_error", "No se pudieron consultar las estaciones")
+        elif path == "/api/v1/eventos":
+            # Últimos mensajes del registro de eventos, sin las líneas de auditoría (JSON)
+            lineas = [l for l in list(historial_log) if "[AUDIT]" not in l]
+            self.responder_json(200, {
+                "central": {"puerto_sockets": PORT, "kafka": productor is not None},
+                "items": [{"texto": l, "tipo": tipo_evento(l)} for l in lineas[-150:]],
+            })
         elif path in ("/api/v1/clima", "/api/clima"):
             try:
                 self.responder_json(200, {"items": climas_actuales()})
