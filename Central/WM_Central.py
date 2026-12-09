@@ -165,6 +165,19 @@ try:
 except sqlite3.OperationalError:
     pass
 
+# Columnas del Registry. Las crea también WM_Registry; así da igual quién arranque primero.
+_columnas = {fila[1] for fila in cursor.execute("PRAGMA table_info(estaciones)")}
+if "RegistryStatus" not in _columnas:
+    cursor.execute("ALTER TABLE estaciones ADD COLUMN RegistryStatus TEXT NOT NULL DEFAULT 'NOT_REGISTERED'")
+if "RegistryAt" not in _columnas:
+    cursor.execute("ALTER TABLE estaciones ADD COLUMN RegistryAt TEXT")
+if "CredentialHash" not in _columnas:
+    cursor.execute("ALTER TABLE estaciones ADD COLUMN CredentialHash TEXT")
+cursor.execute("""
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_estaciones_credential_hash
+    ON estaciones (CredentialHash)
+""")
+
 cursor.execute("""
     CREATE TABLE IF NOT EXISTS operarios(
         ID TEXT PRIMARY KEY,
@@ -2416,10 +2429,12 @@ def _registrar_estacion(id_estacion, ubicacion, credencial, conn, addr, sector_i
                 "SELECT 1 FROM wm_station_crypto_sessions WHERE StationID = ?",
                 (id_estacion,),
             ).fetchone() is not None
-            rotar_sesion = (
+            # Revocada = tiene sesión criptográfica pero se le borró la clave. Si el Registry
+            # le ha dado un alta nueva, borra su sesión y deja de contar como revocada.
+            rotar_sesion = session_existente and (
                 (estacion_previa is not None
                  and estacion_previa.get("clave_revocada", False))
-                or (session_existente and not clave_existente)
+                or not clave_existente
             )
             if rotar_sesion and not renovar:
                 # Clave revocada: la WS sigue fuera de servicio hasta que su monitor
@@ -2448,11 +2463,14 @@ def _registrar_estacion(id_estacion, ubicacion, credencial, conn, addr, sector_i
             estacion_actual = estaciones[id_estacion]
             rechazo = None
             sec = None
-            if estacion_actual["ubicacion"] != ubicacion_registrada:
-                rechazo = ("ubicación no válida", "UBICACION_INCORRECTA")
-            elif estacion_actual["conn"] is not None:
+            if estacion_actual["conn"] is not None:
                 rechazo = ("la WS ya está conectada", "YA_CONECTADA")
             else:
+                # Manda el Registry: si se dio de alta de nuevo en otra ubicación, la
+                # memoria de la Central se pone al día en vez de rechazarla
+                if estacion_actual["ubicacion"] != ubicacion_registrada:
+                    estacion_actual["ubicacion"] = ubicacion_registrada
+                    estacion_actual["sector"] = None
                 sec = asignar_sector(id_estacion, ubicacion, sector_idx)
                 if sec is None:
                     rechazo = (f"no quedan sectores libres en {ubicacion}", "SIN_SECTORES")
