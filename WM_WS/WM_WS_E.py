@@ -12,6 +12,10 @@ import logging
 import sqlite3
 import uuid
 from kafka import KafkaProducer, KafkaConsumer, TopicPartition   # pip install kafka-python
+
+# WM_Security.py está en la raíz del repo (lo comparten Central y WS). En Docker está
+# junto al script en /app y esta línea no cambia nada.
+sys.path.insert(1, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import WM_Security as wm_security
 
 FORMAT = 'utf-8'

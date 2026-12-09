@@ -96,7 +96,7 @@ Todo en el mismo proyecto de Railway.
 ### 2.2 WM_Central + WM_Registry
 Railway solo da un dominio HTTPS por servicio y un volumen no se puede compartir entre
 servicios, pero Central y Registry tienen que usar la **misma BD**. Por eso van en el mismo
-contenedor (`Dockerfile` de la raíz + `start_cloud.sh`):
+contenedor (`Dockerfile` de la raíz + `WM_Central/start_cloud.sh`):
 
 - El Registry escucha solo en `127.0.0.1:8443`, dentro del contenedor.
 - El panel web de la Central le reenvía todo lo que llega a `/registry/...`. Desde fuera,
@@ -111,10 +111,10 @@ Pasos:
    paso 4 ya creado, generar el certificado con ese nombre y pasarlo a Base64:
    ```
    python generar_certificado.py xxxxx.proxy.rlwy.net
-   [Convert]::ToBase64String([IO.File]::ReadAllBytes("certs\servidor.crt"))
-   [Convert]::ToBase64String([IO.File]::ReadAllBytes("certs\servidor.key"))
+   [Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD\certs\servidor.crt"))
+   [Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD\certs\servidor.key"))
    ```
-   `start_cloud.sh` los escribe en `certs/` al arrancar el contenedor.
+   `WM_Central/start_cloud.sh` los escribe en `certs/` al arrancar el contenedor.
 3. **Variables** del servicio:
 
    | Variable | Valor |
@@ -172,18 +172,18 @@ En cualquier PC con Internet:
 ```
 $env:OPENWEATHER_KEY = "<api key de OpenWeather>"
 $env:WM_API_SERVICE_TOKEN = "<el mismo que en la Central>"
-python WM_W.py https://<dominio-de-la-central>
+python WM_W/WM_W.py https://<dominio-de-la-central>
 ```
 
-`ciudades.json` asocia cada WS a una ciudad y se puede editar en caliente. Si hay helada
+`WM_W/ciudades.json` asocia cada WS a una ciudad y se puede editar en caliente. Si hay helada
 (menos de 0 °C) o precipitación (lluvia, nieve, tormenta), la Central bloquea la WS
 (`ALERTA_CLIMA`) hasta que el clima vuelva a ser normal. Ver el contrato completo en el `README.md`.
 
 ## 4. Estaciones (WM_WS_M + WM_WS_E)
 
 ```
-python WM_WS_M.py <puerto_engine> <ip_central> <puerto_central> <url_registry> <id_ws> <ubicacion>
-python WM_WS_E.py <ip_kafka> <puerto_kafka> <ip_monitor> <puerto_monitor>
+python WM_WS/WM_WS_M.py <puerto_engine> <ip_central> <puerto_central> <url_registry> <id_ws> <ubicacion>
+python WM_WS/WM_WS_E.py <ip_kafka> <puerto_kafka> <ip_monitor> <puerto_monitor>
 ```
 
 Menú del Monitor:
@@ -235,8 +235,8 @@ docker run -it --rm -e WM_FO_GATEWAY_URL=https://<dominio-del-gateway> wm-fo pyt
 docker run -it --rm -e WM_FO_GATEWAY_URL=https://<dominio-del-gateway> wm-fo python WM_FO.py KAFKA_HOST KAFKA_PORT FO_02
 ```
 Menú: `R <estacion> <segundos>`, `L` (estado de las estaciones), `F <fichero>`, `FIN`.
-`peticiones.txt`: una línea `id_estacion#segundos`. Las líneas con `//` se ignoran y entre
-peticiones hay 4 s.
+`WM_FO/peticiones.txt` (dentro de la imagen, `peticiones.txt`): una línea `id_estacion#segundos`.
+Las líneas con `//` se ignoran y entre peticiones hay 4 s.
 
 ## 5. Prueba en el aula (sin Railway): 1 PC central + 2 PCs
 
@@ -244,9 +244,10 @@ peticiones hay 4 s.
 |---|---|
 | PC A | Kafka + WM_Central + WM_Registry + WM_FO_Gateway (+ Front) |
 | PC B | WS_01 y WS_02 (monitor + engine) y FO_01 |
-| PC C | WS_03 y WS_04, FO_02 (con `peticiones.txt`) y WM_W |
+| PC C | WS_03 y WS_04, FO_02 (con `WM_FO/peticiones.txt`) y WM_W |
 
 En todos: `pip install -r requirements.txt` y el repositorio actualizado (`git pull`).
+Todos los comandos se lanzan **desde la raíz del repositorio** (ahí están `certs/` y `database.db`).
 `IP_A` es la IPv4 del PC A en la red del aula (`ipconfig`).
 
 ### 5.1 PC A
@@ -262,10 +263,10 @@ En todos: `pip install -r requirements.txt` y el repositorio actualizado (`git p
    Central y Registry, además, con el mismo `WM_DB` (por defecto los dos usan `database.db`
    de la raíz del repo):
    ```
-   python Central/WM_Central.py 5050 IP_A 9092
-   python Registry/WM_Registry.py            # https://IP_A:8443 con certs/servidor.*
+   python WM_Central/WM_Central.py 5050 IP_A 9092
+   python WM_Registry/WM_Registry.py            # https://IP_A:8443 con certs/servidor.*
    $env:KAFKA_HOST="IP_A"; $env:KAFKA_PORT="9092"; $env:WM_FO_GATEWAY_PROXY_MODE="direct"
-   python WM_FO_Gateway.py
+   python WM_Central/WM_FO_Gateway.py
    $env:API_CENTRAL_URL="http://127.0.0.1:8080"; node Front/server.js    # http://IP_A:3000
    ```
 
@@ -274,28 +275,30 @@ En todos: `pip install -r requirements.txt` y el repositorio actualizado (`git p
 2. Un terminal por proceso. El Engine va en el mismo PC que su Monitor (`127.0.0.1`) y cada WS
    usa un puerto de Engine distinto:
    ```
-   python WM_WS_M.py 8001 IP_A 5050 https://IP_A:8443 WS_01 Bosque_Dioses
-   python WM_WS_E.py IP_A 9092 127.0.0.1 8001
-   python WM_WS_M.py 8002 IP_A 5050 https://IP_A:8443 WS_02 Patio_Armas
-   python WM_WS_E.py IP_A 9092 127.0.0.1 8002
+   python WM_WS/WM_WS_M.py 8001 IP_A 5050 https://IP_A:8443 WS_01 Bosque_Dioses
+   python WM_WS/WM_WS_E.py IP_A 9092 127.0.0.1 8001
+   python WM_WS/WM_WS_M.py 8002 IP_A 5050 https://IP_A:8443 WS_02 Patio_Armas
+   python WM_WS/WM_WS_E.py IP_A 9092 127.0.0.1 8002
    $env:WM_FO_GATEWAY_URL = "http://IP_A:8081"
-   python WM_FO.py IP_A 9092 FO_01
-   python WM_W.py http://IP_A:8080          # en el PC C, con OPENWEATHER_KEY y WM_API_SERVICE_TOKEN
+   python WM_FO/WM_FO.py IP_A 9092 FO_01
+   python WM_W/WM_W.py http://IP_A:8080          # en el PC C, con OPENWEATHER_KEY y WM_API_SERVICE_TOKEN
    ```
    Cada Engine guarda su riego en curso en `riego_WS_xx.json` en la carpeta desde la que se
    lanza. Para probar la caída del Engine, hay que volver a lanzarlo desde la misma carpeta.
 
 ## 6. Pruebas en local (un solo PC)
 
+Desde la raíz del repositorio:
+
 ```
 ParteKafka\arrancar_kafka.bat localhost
 python generar_certificado.py ; python generar_certificado.py --ws
-python Central/WM_Central.py 5050 localhost 9092
-python Registry/WM_Registry.py
-python WM_FO_Gateway.py                     # con WM_FO_GATEWAY_PROXY_MODE=direct
-python WM_WS_M.py 8000 127.0.0.1 5050 https://127.0.0.1:8443 WS_01 Bosque_Dioses
-python WM_WS_E.py localhost 9092 127.0.0.1 8000
-python WM_FO.py localhost 9092 FO_01 peticiones.txt
+python WM_Central/WM_Central.py 5050 localhost 9092
+python WM_Registry/WM_Registry.py
+python WM_Central/WM_FO_Gateway.py                     # con WM_FO_GATEWAY_PROXY_MODE=direct
+python WM_WS/WM_WS_M.py 8000 127.0.0.1 5050 https://127.0.0.1:8443 WS_01 Bosque_Dioses
+python WM_WS/WM_WS_E.py localhost 9092 127.0.0.1 8000
+python WM_FO/WM_FO.py localhost 9092 FO_01 WM_FO/peticiones.txt
 ```
 
 En local se abre el panel de escritorio (Tkinter) y además el panel web en http://localhost:8080.

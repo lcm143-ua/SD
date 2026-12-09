@@ -4,8 +4,8 @@ FROM python:3.12-slim
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY Central/WM_Central.py Central/InvernaliaZonas.png ./
-COPY Registry/WM_Registry.py WM_Security.py WM_FO_Gateway.py start_cloud.sh ./
+COPY WM_Central/WM_Central.py WM_Central/InvernaliaZonas.png ./
+COPY WM_Registry/WM_Registry.py WM_Security.py WM_Central/WM_FO_Gateway.py WM_Central/start_cloud.sh ./
 # Por si el .sh llega con finales de línea de Windows (CRLF)
 RUN sed -i 's/\r$//' start_cloud.sh
 

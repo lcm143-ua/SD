@@ -33,7 +33,7 @@ MAX_CUERPO = 4096
 
 
 def cert_por_defecto(nombre):
-    # certs/ en la carpeta actual, junto al script o en la raíz del proyecto (Registry/..)
+    # certs/ en la carpeta actual, junto al script o en la raíz del proyecto (WM_Registry/..)
     carpeta = Path(__file__).resolve().parent
     for base in (Path.cwd(), carpeta, carpeta.parent):
         ruta = base / "certs" / nombre
