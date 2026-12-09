@@ -22,7 +22,7 @@ Railway, Kafka, sockets TLS, API REST, cifrado simétrico y auditoría.
 | `Dockerfile*` | Imágenes: `Dockerfile` (Central + Registry, el que usa Railway), `.ws`, `.fo`, `.gateway`, `.front` |
 | `DESPLIEGUE.md` | Guía de despliegue paso a paso (Railway, aula y local) |
 | `Nombres.txt` | Integrantes del grupo |
-| `Memoria/`, `P3/` | Memoria y enunciados |
+| `Memoria/` | Memoria y guía de pruebas |
 
 Los Dockerfiles se construyen desde la raíz (`docker build -f Dockerfile.ws -t wm-ws .`).
 En local, todos los programas se lanzan **desde la raíz del repositorio**, por ejemplo

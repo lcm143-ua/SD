@@ -15,3 +15,8 @@ desktop.ini
 # BD de pruebas y claves privadas sueltas
 *.db
 *.key
+
+# Enunciados y notas internas: no van al repo
+Practica_SD2627_WaterManagement_Vfinal.pdf
+P3/
+Memoria/nos_falta_guia.txt
