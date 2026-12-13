@@ -1,0 +1,104 @@
+PROMPTS DE IA - Borja Lara Zarco
+
+
+[24/11/2026]
+No, yo tengo qeu hacer el monitor y el weather control office solo. dime como empiezo
+
+[24/11/2026]
+dime paso a paso como arreglo la conexiión con OpenWheather
+
+[02/12/2026]
+Podría avanzar algo más que no interfiera en las tareas de Laura?
+
+[02/12/2026]
+tengo que hacer alguna interfaz pequeña en esta parte, algo nuevo visual??
+
+[24/11/2026]
+me sigue saliendo esto: {"cod":401, "message": "Invalid API key. Please see https://openweathermap.org/faq#error401 for more info."}
+
+[24/11/2026]
+esto para que sirve?: setx OPENWEATHER_KEY "tu_key"
+
+[24/11/2026]
+dime como corrijo WM_W.py y central_prueba.py lo que no tenga bien y dimeelo, luego yo compruebo las dos terminales
+
+[01/12/2026]
+que me falta por completar del el WM_W.py
+
+[01/12/2026]
+dame 3 paginas web para poder saber hacer lo que me falta dle monitor
+
+[01/12/2026]
+dame esto de otra manra, no quiero usar el try except:
+[pegado: mi código de cargar_credenciales / guardar_credenciales / borrar_credenciales]
+
+[01/12/2026]
+dime de donde has sacado lo de Conectarse a la Central por TLS y autenticarse, pasae la url
+
+[02/12/2026]
+Que me falta para acaber el monitor?
+
+[08/12/2026]
+cuales son los archivos que ha subido Laura?
+
+[09/12/2026]
+En el proyecto de la Release 2 de SD, dice que el github tiene que tener un estructura, la cumplimos?
+
+[08/12/2026]
+Haz una búsqueda profunda, y mira que todo funcione corrctamente como dicta la práctica y la guía. Si hay fallos no los arrégles, numéramelos todos por importancia: Fíjate en la Guia_Monitor_Release2.pdf y Practica_SD2627_Watermanagement_Release2.pdf
+
+[09/12/2026]
+Pero que puntos no nos funcionan de la guía de corrección?
+
+[09/12/2026]
+Dime paso a paso como conectar el railway para hacer las pruebas
+
+[09/12/2026]
+y porque aotra red
+
+[09/12/2026]
+Y si me conecto por cable ethernet a los dos pcs del aula?
+
+[09/12/2026]
+Pero no tengo que hacerlo como la última vez en la release 1? Los tres en la misma ip?
+
+[09/12/2026]
+No entiendo el 2.4 dime donde
+
+[09/12/2026]
+como hago esto:  La línea ${{SD.…}} copia el secreto HMAC del servicio SD (la Central). Si al guardar Railway marca esa línea en rojo, dime cómo se llama exactamente la caja de la Central.
+
+[09/12/2026]
+al poner esto sale ($env:WM_FO_GATEWAY_URL = "https://gateway-production-18efd230.up.railway.app"):
+el nombre de rchivo, el nombre de directorio o la sintaxis de la etiqueta del volumen no son correctos.
+
+[09/12/2026]
+como paro el railway para que no consuma
+
+[13/12/2026]
+puedo apagar SD, kafka, gateway y front?
+
+[09/12/2026]
+Vale pues quiero probar ya las pruebas de la release 2, la guia railway y las pruebas que nos preguntará el profesor
+
+[09/12/2026]
+vamos a hacerlas poco a poco
+
+[09/12/2026]
+Dime que terminal cierro y todo: La Central rechaza la credencial falsa. Ahora ciérralo con 0 y ejecuta Remove-Item Env:WM_WS_CREDENTIAL.
+
+[13/12/2026]
+aparece esto: file is not a database
+Y sale SD crashed
+
+[13/12/2026]
+porque tengo que poner la base de datos nueva? y no la de database.db?
+
+[13/12/2026]
+Esto tengo que hacerlo ahora?:
+[pegado: lista de tareas pendientes antes de la defensa]
+Dime cuales son los 3 fallos que me quedan.
+
+[13/12/2026]
+[pegado: línea [AUDIT] de Railway con "source_ip": null]
+Empezamos con esto y luego con los tres fallos.
