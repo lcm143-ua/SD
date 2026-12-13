@@ -2370,14 +2370,16 @@ def estaciones_con_clave():
 
 
 def _cerrar_socket_revocado(conn):
+    # Solo se corta la conexión (shutdown): el hilo de handle_client, que es el dueño del
+    # socket, ve el fin de la conexión y lo cierra él en su finally. Si se cerrara aquí
+    # (close desde otro hilo), el sistema reutiliza el descriptor para el siguiente fichero
+    # que se abre (la BD) y el hilo de la estación, que sigue usando "su" socket TLS,
+    # escribiría dentro de la base de datos ("file is not a database").
+    # socket.socket.shutdown actúa sobre el descriptor sin tocar el estado TLS del objeto.
     if conn is None:
         return
     try:
-        conn.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        pass
-    try:
-        conn.close()
+        socket.socket.shutdown(conn, socket.SHUT_RDWR)
     except OSError:
         pass
 
