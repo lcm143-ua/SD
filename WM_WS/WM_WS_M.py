@@ -449,6 +449,19 @@ def _invalidar_sesion():
     return anterior
 
 
+def _perder_conexion_central():
+    # Se llama con lock_central cogido. Solo se pierde el socket: la clave y la sesión
+    # siguen valiendo, así que el engine sigue conectado y el riego en curso continúa
+    # (el engine recibe CENTRAL#KO y no acepta riegos nuevos). Si al volver la Central
+    # no reconoce la clave (revocada o rechazada), entonces sí se invalida la sesión.
+    global central
+    anterior = central
+    central = None
+    if anterior is not None:
+        _desactivar_socket_cifrado(anterior)
+    return anterior
+
+
 def _cerrar_engine_activo():
     # Al cambiar la sesión se corta el canal con el engine: al reconectarse
     # recibe la clave nueva (o ninguna, y entonces no acepta riegos)
@@ -472,10 +485,9 @@ def hablar_central(msg):
             respuesta = receive(central)
         except OSError:     # incluye timeouts, conexión reseteada y sobres no válidos
             respuesta = None
-        anterior = _invalidar_sesion() if respuesta is None else None
+        anterior = _perder_conexion_central() if respuesta is None else None
     if anterior is not None:
         anterior.close()
-        _cerrar_engine_activo()
     return respuesta
 
 
@@ -515,6 +527,13 @@ def mantener_central(addr, id_ws, ubicacion):
             try:
                 sock, clave, sesion = autenticarse(addr, id_ws, ubicacion)
             except AutenticacionRechazada as e:
+                # La clave que se conservaba tras perder la conexión ya no vale:
+                # el engine se queda sin clave (fuera de servicio)
+                with lock_central:
+                    tenia_clave = clave_sesion is not None
+                    _invalidar_sesion()
+                if tenia_clave:
+                    _cerrar_engine_activo()
                 if str(e) == CLAVE_REVOCADA:
                     # La central ha cerrado la sesión al revocar y no deja volver con
                     # REGISTER: la WS queda fuera de servicio hasta la opción 3
@@ -536,11 +555,24 @@ def mantener_central(addr, id_ws, ubicacion):
                 time.sleep(REINTENTO_CENTRAL)
                 continue
             with lock_central:
+                # Tras una caída de la Central vuelve la misma clave y sesión: el engine
+                # sigue conectado y el riego en curso no se interrumpe
+                misma_clave = (clave_sesion is not None and clave == clave_sesion
+                               and str(sesion) == str(sesion_criptografica))
                 central = sock
                 clave_sesion = clave
                 sesion_criptografica = sesion
-                generacion_clave += 1
-                clave_desde = time.time()
+                if not misma_clave:
+                    generacion_clave += 1
+                    clave_desde = time.time()
+            if misma_clave:
+                print(f"\n[CENTRAL] Conexión con la Central recuperada. Sesión {sesion},"
+                      f" misma clave (huella {huella(clave)})")
+                renovar_clave = False
+                estado_notificado = None    # se vuelve a comunicar el estado actual
+                caida_avisada = False
+                cambio_estado.set()
+                continue
             _cerrar_engine_activo()     # el engine se reconecta y recibe la clave nueva
             print(f"\n[CENTRAL] Autenticada{' con clave NUEVA' if renovar_clave else ''}."
                   f" Sesión {sesion}, clave recibida (huella {huella(clave)})")
