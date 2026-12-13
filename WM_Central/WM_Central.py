@@ -13,6 +13,7 @@ import secrets
 import queue
 import time
 import logging
+import uuid
 from datetime import datetime, timezone
 from collections import deque
 from contextlib import closing, contextmanager
@@ -71,6 +72,9 @@ OPERARIO_LOCAL = "LOCAL"    # riego lanzado desde el menú del engine (no hay FO
 # último que sabe y avisa al operario. Si el RIEGO_FIN llega después, lo corrige.
 ESPERA_RIEGO_FIN = 5
 CIERRES_PROVISIONALES = ("AVERIA", "DESCONEXION")
+# Si tras enviar un REGAR la estación no confirma el inicio (RIEGO_INICIO) ni lo rechaza
+# en este tiempo, la orden se da por perdida: se libera la estación y se avisa al operario
+ESPERA_INICIO_RIEGO = 20
 logging.getLogger("kafka").setLevel(logging.CRITICAL)
 
 # Protocolo de sockets recomendado en el enunciado: <STX><DATA><ETX><LRC>
@@ -1553,6 +1557,12 @@ def enviar_orden(id_estacion, orden):
                 TOPIC_ORDENES, key=id_estacion.encode(FORMAT), value=encrypted)
             if orden.startswith("REGAR#") and estacion is not None:
                 estacion["riego_pendiente"] = True
+                marca = uuid.uuid4().hex
+                estacion["riego_pendiente_marca"] = marca
+                vigilante = threading.Timer(
+                    ESPERA_INICIO_RIEGO, _riego_sin_inicio, args=(id_estacion, orden, marca))
+                vigilante.daemon = True
+                vigilante.start()
     except sqlite3.Error as e:
         log(f"[ORDEN] No se pudo verificar el registro de '{_limpiar(id_estacion)}' ({type(e).__name__})")
         return False
@@ -1561,6 +1571,30 @@ def enviar_orden(id_estacion, orden):
         return False
     log(f"[ORDEN -> {_limpiar(id_estacion)}] mensaje operativo cifrado enviado")
     return True
+
+def _riego_sin_inicio(id_estacion, orden, marca):
+    # Vigilante de un REGAR: si la estación sigue con el riego pendiente de esta misma
+    # orden, no ha llegado ni el RIEGO_INICIO ni el RECHAZADO. Sin esto la estación se
+    # quedaría para siempre "fuera de servicio" para nuevos riegos.
+    with lock_estaciones:
+        estacion = estaciones.get(id_estacion)
+        if (estacion is None or not estacion.get("riego_pendiente", False)
+                or estacion.get("riego_pendiente_marca") != marca):
+            return
+        estacion["riego_pendiente"] = False
+    partes = orden.split("#")
+    id_operario = partes[2] if len(partes) > 2 else OPERARIO_CENTRAL
+    log(f"[RIEGO] ERROR: '{_limpiar(id_estacion)}' no ha empezado el riego en {ESPERA_INICIO_RIEGO} s:"
+        " la orden se da por perdida y la estación vuelve a aceptar riegos")
+    _auditar_evento_ws(
+        id_estacion, "IRRIGATION_ORDER_LOST", "FAILED",
+        "La estación no confirmó el inicio de un riego autorizado",
+        details={"operator_id": id_operario, "timeout_seconds": ESPERA_INICIO_RIEGO},
+        transport="Kafka",
+    )
+    notificar_operario(id_operario, f"DENEGADO#{id_operario}#{id_estacion}#la estación no ha"
+                                    " respondido a la orden de riego, vuelve a pedirlo")
+
 
 def notificar_operario(id_operario, mensaje):
     # Mensajes para WM_FO. Los riegos de la central o del menú del engine no tienen FO.

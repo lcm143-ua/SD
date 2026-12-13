@@ -12,6 +12,7 @@ import logging
 import sqlite3
 import uuid
 from kafka import KafkaProducer, KafkaConsumer, TopicPartition   # pip install kafka-python
+from kafka import ConsumerRebalanceListener
 
 # WM_Security.py está en la raíz del repo (lo comparten Central y WS). En Docker está
 # junto al script en /app y esta línea no cambia nada.
@@ -66,6 +67,9 @@ REINTENTO_KAFKA = 3             # segundos entre intentos de conexión con el br
 # Si el engine se reinicia, el broker tarda como mucho esto en dar por muerta la
 # sesión anterior del grupo y repartirle la partición a la nueva
 SESION_KAFKA_MS = 6000
+# Si el grupo del engine no tiene posición guardada, se leen las órdenes desde este
+# margen antes de recibir la clave (en vez de solo las que lleguen tras la asignación)
+MARGEN_ORDENES = 5
 
 # Fichero donde se guarda el riego en curso cada segundo (riego_WS_01.json):
 # si el engine se cae regando, al volver envía el RIEGO_FIN con lo que se llegó a regar
@@ -82,6 +86,7 @@ clave_sesion = None
 sesion_criptografica = None
 sesion_engine = None
 id_asignado = threading.Event()     # el consumidor de órdenes necesita el ID para su grupo
+momento_clave = None                # cuándo llegó la clave del monitor (time.time())
 secure_sockets = {}
 secure_sockets_lock = threading.Lock()
 
@@ -106,7 +111,7 @@ lock_riego = threading.Lock()
 
 
 def asignar_identidad_monitor(mensaje):
-    global id_ws, clave_sesion, sesion_criptografica, sesion_engine
+    global id_ws, clave_sesion, sesion_criptografica, sesion_engine, momento_clave
     partes = mensaje.split("#")
     if partes[0] != "ID" or len(partes) != 5 or not partes[1]:
         raise ValueError("identidad del monitor no válida")
@@ -128,6 +133,7 @@ def asignar_identidad_monitor(mensaje):
     clave_sesion = clave
     sesion_criptografica = partes[3]
     sesion_engine = partes[4]
+    momento_clave = time.time()
     id_asignado.set()
     return id_ws
 
@@ -345,6 +351,33 @@ def publicar_evento(mensaje, confirmar=False, message_id=None, identidad=None):
     return True
 
 
+class PosicionInicialOrdenes(ConsumerRebalanceListener):
+    # Con "latest", un grupo sin posición guardada (engine nuevo, o que nunca llegó a
+    # confirmar una orden) empieza a leer cuando Kafka le asigna la partición. Tras un
+    # reinicio eso tarda hasta SESION_KAFKA_MS, y la Central puede haber mandado ya una
+    # orden (el monitor la da por disponible en cuanto el engine responde OK): se perdería.
+    # Por eso, si no hay posición guardada, se empieza en el momento en que llegó la clave.
+    def __init__(self, consumidor):
+        self.consumidor = consumidor
+
+    def on_partitions_revoked(self, revoked):
+        pass
+
+    def on_partitions_assigned(self, assigned):
+        if momento_clave is None:
+            return
+        desde = int((momento_clave - MARGEN_ORDENES) * 1000)
+        for tp in assigned:
+            try:
+                if self.consumidor.committed(tp) is not None:
+                    continue
+                posicion = self.consumidor.offsets_for_times({tp: desde}).get(tp)
+                if posicion is not None:
+                    self.consumidor.seek(tp, posicion.offset)
+            except Exception:
+                pass    # si falla, se queda en "latest" como antes
+
+
 def escuchar_ordenes(bootstrap):
     # Recibe las órdenes de la central. Todas las estaciones leen el mismo topic
     # y cada engine se queda solo con las que llevan su ID.
@@ -358,11 +391,13 @@ def escuchar_ordenes(bootstrap):
     consumidor = None
     while consumidor is None:
         try:
-            consumidor = KafkaConsumer(TOPIC_ORDENES, bootstrap_servers=bootstrap,
+            consumidor = KafkaConsumer(bootstrap_servers=bootstrap,
                                        group_id=f"WM_engine_{id_ws}", auto_offset_reset="latest",
                                        enable_auto_commit=False, session_timeout_ms=SESION_KAFKA_MS,
                                        heartbeat_interval_ms=SESION_KAFKA_MS // 3)
+            consumidor.subscribe([TOPIC_ORDENES], listener=PosicionInicialOrdenes(consumidor))
         except Exception:
+            consumidor = None
             time.sleep(REINTENTO_KAFKA)
 
     espera_reintento = 1
