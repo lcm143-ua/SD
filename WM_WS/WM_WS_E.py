@@ -70,6 +70,11 @@ SESION_KAFKA_MS = 6000
 # Si el grupo del engine no tiene posición guardada, se leen las órdenes desde este
 # margen antes de recibir la clave (en vez de solo las que lleguen tras la asignación)
 MARGEN_ORDENES = 5
+# Una orden de una sesión posterior a la del engine se espera como mucho esto (lo que
+# tarda en llegar la clave nueva del monitor tras una renovación); después se descarta.
+# Si la Central cambia de base de datos, las sesiones vuelven a empezar y en Kafka
+# pueden quedar órdenes viejas con números de sesión más altos.
+ESPERA_CLAVE_NUEVA = 10
 
 # Fichero donde se guarda el riego en curso cada segundo (riego_WS_01.json):
 # si el engine se cae regando, al volver envía el RIEGO_FIN con lo que se llegó a regar
@@ -87,6 +92,9 @@ sesion_criptografica = None
 sesion_engine = None
 id_asignado = threading.Event()     # el consumidor de órdenes necesita el ID para su grupo
 momento_clave = None                # cuándo llegó la clave del monitor (time.time())
+# Prueba de la guía: clave cambiada solo en este extremo (comando X). Los mensajes de
+# Kafka se cifran y descifran con una clave distinta de la de la Central hasta repetir X.
+clave_alterada = False
 secure_sockets = {}
 secure_sockets_lock = threading.Lock()
 
@@ -108,6 +116,14 @@ bloqueada = False
 # teclado y el hilo del riego, así que se protege con un lock.
 riego = None
 lock_riego = threading.Lock()
+
+
+def clave_kafka(clave):
+    # Clave con la que se cifra/descifra en Kafka. Con X se altera el primer byte:
+    # la Central (que tiene la buena) ya no puede leer nada de esta estación y viceversa.
+    if clave is None or not clave_alterada:
+        return clave
+    return bytes([clave[0] ^ 0xFF]) + clave[1:]
 
 
 def asignar_identidad_monitor(mensaje):
@@ -328,6 +344,7 @@ def publicar_evento(mensaje, confirmar=False, message_id=None, identidad=None):
         print("[KAFKA] Sin conexión con el broker; evento pendiente")
         return False
     estacion, clave, sesion = identidad or (id_ws, clave_sesion, sesion_criptografica)
+    clave = clave_kafka(clave)
     if estacion is None or clave is None or len(clave) != 32 or sesion is None:
         print("[KAFKA] Evento denegado: no hay una sesión criptográfica válida")
         return False
@@ -378,6 +395,18 @@ class PosicionInicialOrdenes(ConsumerRebalanceListener):
                 pass    # si falla, se queda en "latest" como antes
 
 
+def _orden_para_clave_futura(envelope):
+    # True si la orden es de una sesión que el engine todavía no tiene (merece esperar).
+    if envelope is None:
+        return False
+    if clave_sesion is None or sesion_criptografica is None:
+        return True
+    try:
+        return int(envelope["session"]) > int(sesion_criptografica)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def escuchar_ordenes(bootstrap):
     # Recibe las órdenes de la central. Todas las estaciones leen el mismo topic
     # y cada engine se queda solo con las que llevan su ID.
@@ -401,7 +430,9 @@ def escuchar_ordenes(bootstrap):
             time.sleep(REINTENTO_KAFKA)
 
     espera_reintento = 1
+    esperando = None    # (offset, desde) de la orden que espera una clave nueva
     for registro in consumidor:
+        envelope = None
         try:
             if not isinstance(registro.key, bytes) or not isinstance(registro.value, bytes):
                 raise wm_security.MessageSecurityError("invalid Kafka message")
@@ -418,7 +449,7 @@ def escuchar_ordenes(bootstrap):
             ):
                 raise wm_security.MessageSecurityError("stale station session")
             mensaje, envelope = wm_security.open_message(
-                clave_sesion, registro.value, id_ws, sesion_criptografica,
+                clave_kafka(clave_sesion), registro.value, id_ws, sesion_criptografica,
                 f"kafka:{TOPIC_ORDENES}", "central->engine",
             )
             state_db = wm_security.station_state_db_path(id_ws)
@@ -439,7 +470,37 @@ def escuchar_ordenes(bootstrap):
             )
             consumidor.commit()
             espera_reintento = 1
-        except (wm_security.MessageSecurityError, sqlite3.Error) as error:
+        except wm_security.MessageSecurityError as error:
+            if esperando is None or esperando[0] != registro.offset:
+                esperando = (registro.offset, None)
+            if clave_sesion is None:
+                # Sin clave no se puede leer ni hacer nada: se espera a que llegue
+                consumidor.seek(
+                    TopicPartition(registro.topic, registro.partition), registro.offset)
+                time.sleep(1)
+                continue
+            if esperando[1] is None:
+                esperando = (registro.offset, time.time())
+            if (_orden_para_clave_futura(envelope)
+                    and time.time() - esperando[1] < ESPERA_CLAVE_NUEVA):
+                # Orden de una sesión posterior (le está llegando la clave nueva del
+                # monitor): se deja pendiente un momento y se vuelve a intentar
+                consumidor.seek(
+                    TopicPartition(registro.topic, registro.partition), registro.offset)
+                time.sleep(1)
+            else:
+                # Clave distinta, sesión antigua o mensaje manipulado: no se podrá leer
+                # nunca, así que se descarta para no bloquear las órdenes siguientes
+                if envelope is not None and str(envelope.get("session")) == str(sesion_criptografica):
+                    print("\n[SEGURIDAD] ERROR: orden de la Central descartada, no se puede descifrar"
+                          " con la clave de esta estación (¿clave distinta en un extremo o mensaje"
+                          " manipulado?)")
+                else:
+                    print("[KAFKA] Orden antigua de otra sesión descartada")
+                consumidor.commit()
+                esperando = None
+                espera_reintento = 1
+        except sqlite3.Error as error:
             print(f"[KAFKA] Orden no procesada ({type(error).__name__}); offset pendiente")
             consumidor.seek(
                 TopicPartition(registro.topic, registro.partition), registro.offset)
@@ -729,11 +790,12 @@ def mostrar_menu():
     print("  P = parar riego\n")
     print("  K = provocar avería (KO)\n")
     print("  O = resolver avería (OK)\n")
+    print("  X = cambiar/restaurar la clave de cifrado SOLO en esta estación (prueba)\n")
     print("  FIN = salir")
 
 
 def main():
-    global estado_engine
+    global estado_engine, clave_alterada
     num_argumentos = len(sys.argv)
     if num_argumentos != 5:
         print("Uso: python WM_WS_E.py <ip_broker> <puerto_broker> <ip_monitor> <puerto_monitor>")
@@ -770,6 +832,13 @@ def main():
             elif comando == "O":
                 estado_engine = OK
                 print("[AVERÍA] Fuga resuelta: se responderá OK al monitor")
+            elif comando == "X":
+                clave_alterada = not clave_alterada
+                if clave_alterada:
+                    print("[SEGURIDAD] Clave de cifrado CAMBIADA solo en esta estación: la Central"
+                          " no podrá leer sus mensajes ni esta estación las órdenes de la Central")
+                else:
+                    print("[SEGURIDAD] Clave de cifrado RESTAURADA: vuelve a coincidir con la de la Central")
             elif comando == "R":
                 if len(partes) != 2 or not partes[1].isdigit() or int(partes[1]) <= 0:
                     print("Uso: R <segundos>   (ejemplo: R 30)")

@@ -1654,7 +1654,12 @@ def procesar_con_reintentos(registro):
             procesar_evento(registro)
             return True
         except wm_security.MessageSecurityError as e:
-            log(f"[SECURITY] Evento Kafka rechazado ({type(e).__name__})")
+            try:
+                origen = _limpiar(registro.key.decode(FORMAT))
+            except Exception:
+                origen = "desconocida"
+            log(f"[SECURITY] ERROR: evento de la estación '{origen}' rechazado, no se puede"
+                f" descifrar con su clave (clave distinta, sesión antigua o mensaje manipulado)")
             auditar(
                 "SECURITY_REJECTION", "REJECTED",
                 detalle="Evento de estación inválido o no autenticado",
