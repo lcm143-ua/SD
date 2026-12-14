@@ -1,0 +1,117 @@
+PROMPTS DE IA - Laura Caturla Martín
+
+[1-12-26]
+Sobre esta práctica tengo que hacer registry y modificar central. Dime las tareas que debo hacer ordenadas cronológicamente
+
+[1-12-26]
+Como se conectan las estaciones ahora mismo, como se gestionan los mensajes y como se guardan los datos en la base de datos
+
+[1-12-26]
+Como funciona un servidor HTTP y como se organiza una API registry
+
+[1-12-26]
+
+Qué estructura debería tener WM_Registry y cómo se comunica con la base de datos que utiliza Central.
+
+[8-12-26]
+
+Cómo puedo comprobar que el identificador de una estación no está ya registrado antes de insertarlo en SQLite.
+
+[8-12-26]
+
+Cómo genero las credenciales de las estaciones para que no se guarden en texto plano en la base de datos.
+
+[8-12-26]
+
+Cómo debería devolver Registry las credenciales después de registrar una estación y cómo tiene que recibirlas WM_WS_M.
+
+[8-12-26]
+
+Cómo puedo probar las peticiones POST de Registry desde PowerShell y comprobar que las respuestas son correctas.
+
+[8-12-26]
+
+Cómo configuro HTTPS con un certificado autofirmado para la comunicación entre Registry y WM_WS_M.
+
+[8-12-26]
+
+Cómo puedo hacer que Central compruebe las credenciales que recibe de una estación y rechace las que no sean válidas.
+
+[8-12-26]
+
+Cómo adapto el código actual de Central para añadir la autenticación sin modificar el funcionamiento de los sockets y Kafka que ya tenía.
+
+[8-12-26]
+
+Cómo puedo generar una clave AES-256-GCM diferente para cada estación y cómo se debe guardar de forma segura.
+
+[8-12-26]
+
+Cómo se pasa la clave de cifrado desde Central a WM_WS_M y después a WM_WS_E sin exponerla en los mensajes.
+
+[8-12-26]
+
+Cómo puedo cifrar los mensajes que se envían mediante sockets y descifrarlos cuando llegan a Central, manteniendo el formato de los mensajes que ya utiliza el proyecto.
+
+[8-12-26]
+
+Me está dando problemas la autenticación cuando una estación intenta conectarse a Central. Mira a ver el flujo de credenciales y dime dónde puede estar el fallo.
+
+[8-12-26]
+
+Cómo puedo controlar que una estación no pueda seguir comunicándose con Central después de que se le hayan revocado las claves.
+
+[8-12-26]
+
+Cómo implementar la opción para revocar y restaurar las claves de una estación desde la interfaz de Central.
+
+[8-12-26]
+
+Cómo puedo registrar en una tabla de auditoría los accesos correctos, los accesos rechazados y los cambios de estado de las estaciones.
+
+[8-12-26]
+
+Qué información debería guardar la auditoría para cumplir el enunciado y cómo puedo evitar que se registren eventos duplicados.
+
+[8-12-26]
+
+Cómo puedo obtener la IP de quien realiza una acción para guardarla en la auditoría sin utilizar una IP que haya indicado el propio usuario.
+
+[8-12-26]
+
+Cómo organizo una API_Central para consultar los estados de las estaciones, los operarios y los riegos en curso.
+
+[8-12-26]
+
+Cómo puedo recibir desde Kafka las notificaciones de alertas meteorológicas y de su cancelación que envía WM_W.
+
+[8-12-26]
+
+Revisa las modificaciones que he hecho en WM_Central.py y comprueba que no haya cambiado accidentalmente el funcionamiento de las partes anteriores.
+
+[8-12-26]
+
+Cómo puedo comprobar que Registry y Central utilizan la misma base de datos y que los cambios que hace uno se reflejan correctamente en el otro.
+
+[8-12-26]
+
+Revisa el código de WM_Registry.py y WM_Central.py y dime si hay errores respecto al enunciado de la Release 2. No modifiques nada todavía.
+
+[8-12-26]
+
+Cómo puedo comprobar que una estación registrada recibe sus credenciales, se autentica con Central y obtiene su clave de cifrado.
+
+[8-12-26]
+
+Qué pruebas puedo hacer desde mi ordenador para verificar el cifrado, la autenticación, la revocación y la auditoría antes de probarlo con otros ordenadores.
+
+[8-12-26]
+
+Ayúdame a documentar los cambios realizados en Registry y Central para que quede explicado cómo funciona el registro, la autenticación, el cifrado y la auditoría.
+
+[8-12-26]
+
+Revisa el archivo DESPLIEGUE.md y dime qué información falta para explicar cómo configurar y ejecutar todos los componentes de la Release 2.
+
+Faltan prompts que son similares a esto:
+Que es este error? Como lo soluciono? más capura del error en cuestión
